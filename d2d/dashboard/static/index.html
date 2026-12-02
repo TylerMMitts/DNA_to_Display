@@ -304,6 +304,7 @@ async function render(quiet) {
   const m = $('#main');
   if (page === 'new') return pageNew(m);
   if (page === 'settings') return pageSettings(m);
+  if (page === 'annotate' && ds) return pageAnnotate(m);
   if (!ds) { m.innerHTML = '<div class="empty">No datasets yet. Click <b>Add dataset</b>, or run <code>python -m d2d demo</code>.</div>'; return; }
   try {
     if (page === 'pipeline') await pagePipeline(m, quiet);
@@ -583,6 +584,168 @@ async function testKey() {
   render();
 }
 
+// --- Mask check: annotate a sample of images, score the recipe's masks against them ------
+const BLOB_COLOURS = ['#ef6b60', '#55c287', '#6b93f0', '#c77dff', '#ff9f1c', '#2ec4b6'];
+let annState = null;
+function agreeCell(a) {
+  if (!a || a.trait_r == null) return '—';
+  const r = a.trait_r, cls = r >= 0.9 ? 'ok' : r >= 0.7 ? 'warn' : 'fail';
+  return `<span class="chip ${cls}">r ${fmt(r, 2)}</span> ${esc(a.trait)}${a.trait_error_pct != null ? ` · ${fmt(a.trait_error_pct, 0)}% off` : ''}`;
+}
+function maskCard(mk) {
+  if (!mk) return '';
+  const res = mk.result || {}, v = res.verdicts || {};
+  const val = (k, f = 'num') => res[k] ? (f === 'pct' ? fmt(res[k].mean, 1) + '%' : f === 'abs' ? fmt(res[k].abs_mean, 1) : fmt(res[k].mean, 2)) : '—';
+  const rows = [];
+  for (const region of ['subject', 'inner']) if (res[`${region}_iou`])
+    rows.push({key: region, s: region === 'subject' ? 'Subject outline' : 'Inner region', m1: `IoU ${val(`${region}_iou`)} · Dice ${val(`${region}_dice`)}`,
+               m2: `area ${val(`${region}_area_error_pct`, 'pct')} · diameter ${val(`${region}_diameter_error_pct`, 'pct')}` + (region === 'inner' && res.inner_share_error_points ? ` · share ${fmt(res.inner_share_error_points.mean, 1)} pts` : ''), v: v[region]});
+  for (const b of (mk.structures.blobs || [])) if (res[`${b.name}_recall`])
+    rows.push({key: b.name, s: b.name.replace(/_/g, ' '), m1: `found ${pct(res[`${b.name}_recall`].mean, 0)} of clicked · ${pct(res[`${b.name}_precision`].mean, 0)} of detections real`,
+               m2: `count off by ${val(`${b.name}_count_error`, 'abs')} on average`, v: v[b.name]});
+  return `<div class="card" style="margin-top:12px"><div class="card-head"><h3>Mask accuracy <span class="sub">the recipe's masks against your annotations</span></h3>
+      <div class="actions"><a class="btn ${mk.annotated < mk.sample ? 'primary' : ''}" href="#annotate">${mk.annotated ? 'Continue annotating' : 'Annotate'} (${mk.annotated} of ${mk.sample})</a>
+      <button onclick="scoreMasks()" ${mk.annotated ? '' : 'disabled'}>Score</button></div></div>
+    <div class="hint">Outline the subject and the inner region, and click every small structure, on ${mk.sample} sampled images. Scoring compares them with what the recipe segments, so each trait gets a measured accuracy instead of a guess.</div>
+    ${rows.length ? `<table style="margin-top:10px"><thead><tr><th>Structure</th><th>Overlap / detection</th><th>Trait error</th><th>Trait agreement</th><th>Verdict</th></tr></thead><tbody>
+      ${rows.map(r => `<tr><td>${esc(r.s)}</td><td>${r.m1}</td><td>${r.m2}</td><td>${agreeCell((res.trait_agreement || {})[r.key])}</td><td><span class="chip ${r.v === 'good' ? 'ok' : r.v === 'usable' ? 'warn' : 'fail'}">${esc(r.v || '—')}</span></td></tr>`).join('')}</tbody></table>
+      <div class="hint">${fmt(res.images_scored, 0)} images scored. Good: IoU or recall and precision at least 0.8; usable: 0.6. Trait agreement: r across images between the trait measured from the masks (area, or count) and the same trait from your annotations.</div>` : ''}</div>`;
+}
+function zooCard(z) {
+  if (!z) return '';
+  const r = z.result || {}, inUse = new Set((z.in_use || []).map(p => p.structure + ':' + p.model)), inSize = new Set((z.in_use || []).filter(p => p.size_model).map(p => p.structure + ':' + p.size_model));
+  const sname = s => s === 'subject' ? 'Subject outline' : s === 'inner' ? 'Inner region' : s.replace(/_/g, ' ');
+  const rows = [];
+  for (const [s, list] of Object.entries(r.scores || {})) list.forEach((x, i) => rows.push(`<tr>
+    <td>${i ? '' : esc(sname(s))}</td><td>${esc(x.model)}${i === 0 ? ' <span class="chip ok">best</span>' : ''}${inUse.has(s + ':' + x.model) ? ' <span class="chip">in use</span>' : ''}${inSize.has(s + ':' + x.model) ? ' <span class="chip">in use: object size</span>' : ''}</td>
+    <td>${x.metric} ${fmt(x.score, 2)}</td><td>${agreeCell(x)}</td><td>${x.metric === 'F1' ? `found ${pct(x.recall, 0)} · real ${pct(x.precision, 0)}` : `median ${fmt(x.median, 2)}`}</td><td>${fmt(x.images, 0)}</td></tr>`));
+  const installed = z.catalogue.filter(c => c.available && c.name !== 'generic');
+  const more = z.catalogue.filter(c => !c.available);
+  return `<div class="card" style="margin-top:12px"><div class="card-head"><h3>Segmentation models <span class="sub">which model segments each structure best on your references</span></h3>
+      <div class="actions"><button onclick="runZoo()" ${z.running ? 'disabled' : ''}>${z.running ? 'Comparing…' : r.scores ? 'Compare again' : 'Compare models'}</button></div></div>
+    <div class="hint">The router reads the image type, then every installed model that fits is scored against the mask-check references (your annotations or the dataset's own masks), next to d2d's generic recipe. Re-running the traits stage uses a model wherever it beats the generic recipe by more than 0.03.</div>
+    ${r.error ? `<div class="callout warn">${esc(r.error)}</div>` : ''}
+    ${r.route ? `<div class="hint" style="margin-top:8px">Image type: <b>${esc(r.image_type)}</b> · router votes: ${r.route.map(x => `${esc(x.image_type)} ${pct(x.votes, 0)}`).join(', ')}${z.fresh ? '' : ' · <b>references changed since this ran</b>'}</div>` : ''}
+    ${rows.length ? `<table style="margin-top:10px"><thead><tr><th>Structure</th><th>Model</th><th>Score</th><th>Trait agreement</th><th>Detail</th><th>Images</th></tr></thead><tbody>${rows.join('')}</tbody></table>` : ''}
+    <details style="margin-top:10px"><summary>${installed.length} models installed · ${more.length} more available</summary>
+      <table style="margin-top:6px"><tbody>${z.catalogue.filter(c => c.name !== 'generic').map(c => `<tr><td>${esc(c.name)}</td><td>${esc(c.label)}</td><td>${fmt(c.size_gb, 2)} GB</td><td>${c.available ? '<span class="chip ok">installed</span>' : `<span class="chip">${esc(c.install)}</span> ${esc(c.how || '')}`}</td></tr>`).join('')}</tbody></table></details></div>`;
+}
+async function runZoo() {
+  try { await post(`/api/ds/${ds}/zoo/check`); } catch (e) { alert(e.message); }
+  render();
+  const poll = setInterval(async () => {
+    const z = await api(`/api/ds/${ds}/zoo`);
+    if (!z.running) { clearInterval(poll); render(); }
+  }, 5000);
+}
+async function scoreMasks() {
+  try { await post(`/api/ds/${ds}/masks/score`); } catch (e) { alert(e.message); }
+  render();
+}
+async function pageAnnotate(m) {
+  if (!annState || annState.ds !== ds) {
+    const mk = await api(`/api/ds/${ds}/masks`);
+    const tools = [['subject', 'Subject outline', 'poly', '#F1B82D']];
+    if (mk.structures.inner) tools.push(['inner', 'Inner region', 'poly', '#6b93f0']);
+    (mk.structures.blobs || []).forEach((b, i) => tools.push([b.name, `${b.name.replace(/_/g, ' ')} (${b.polarity}, ${b.min_area_px}-${b.max_area_px} px)`, 'point', BLOB_COLOURS[i % BLOB_COLOURS.length]]));
+    const first = Math.max(0, mk.images.findIndex(x => !x.annotated));
+    annState = {ds, mk, tools, i: first, tool: 'subject', ann: null, cur: [], dirty: false};
+  }
+  const S = annState, img = S.mk.images[S.i];
+  if (!S.ann) S.ann = Object.assign({subject: [], inner: [], points: {}}, await api(`/api/ds/${ds}/masks/${img.image_id}`));
+  m.innerHTML = head('Mask check', `Annotate ${S.i + 1} of ${S.mk.images.length}`, `<a class="btn" href="#data">Done</a>`) + `
+    <div class="two" style="grid-template-columns:minmax(0,640px) minmax(260px,1fr);align-items:start">
+      <div class="card" style="padding:10px"><canvas id="annC" width="640" height="640" style="width:100%;max-width:640px;cursor:crosshair;display:block" aria-label="Image to annotate"></canvas></div>
+      <div class="card"><h3>Tool</h3>
+        ${S.tools.map(([k, l, kind, c], n) => `<label class="row" style="margin:6px 0;cursor:pointer"><input type="radio" name="annTool" value="${k}" ${S.tool === k ? 'checked' : ''} onchange="annState.tool=this.value;annState.cur=[];drawAnn()">
+          <span style="width:12px;height:12px;border-radius:50%;background:${c};display:inline-block"></span><span>${n + 1} · ${esc(l)}</span>
+          <span class="chip" id="cnt-${k}">${kind === 'poly' ? (S.ann[k] || []).length + ' shapes' : ((S.ann.points || {})[k] || []).length + ' points'}</span></label>`).join('')}
+        <div class="hint">Outlines: click around the edge, then double-click or press Enter to close the shape. Structures: click once on each one; right-click removes the nearest. Ctrl+Z undoes. Keys 1-${S.tools.length} switch tools.</div>
+        <div class="row" style="margin-top:12px"><button onclick="annClearTool()">Clear this tool</button></div>
+        <div class="row" style="margin-top:12px"><button onclick="annGo(-1)" ${S.i ? '' : 'disabled'}>← Previous</button>
+          <button class="primary" onclick="annSave(1)">Save &amp; next →</button><button class="ghost" onclick="annSave(1, true)">Skip image</button></div>
+        <div class="hint" id="annMsg">${img.annotated ? 'Annotated before; editing.' : ''} Line ${esc(img.genotype)}.</div></div></div>`;
+  const c = $('#annC');
+  S.im = new Image();
+  S.im.onload = drawAnn;
+  S.im.src = img.url;
+  const pos = e => { const r = c.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * 512, (e.clientY - r.top) / r.height * 512]; };
+  const kind = () => S.tools.find(t => t[0] === S.tool)[2];
+  c.onclick = e => { const p = pos(e); if (kind() === 'poly') S.cur.push(p); else { (S.ann.points[S.tool] = S.ann.points[S.tool] || []).push(p); } S.dirty = true; drawAnn(); };
+  c.ondblclick = e => { e.preventDefault(); annClose(); };
+  c.oncontextmenu = e => {
+    e.preventDefault();
+    if (kind() !== 'point') return;
+    const p = pos(e), list = S.ann.points[S.tool] || [];
+    if (!list.length) return;
+    let best = 0;
+    list.forEach((q, j) => { if (Math.hypot(q[0] - p[0], q[1] - p[1]) < Math.hypot(list[best][0] - p[0], list[best][1] - p[1])) best = j; });
+    list.splice(best, 1); S.dirty = true; drawAnn();
+  };
+  document.onkeydown = e => {
+    if (page !== 'annotate') return;
+    if (e.key === 'Enter') annClose();
+    else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) annUndo();
+    else if (/^[1-9]$/.test(e.key) && S.tools[+e.key - 1]) { S.tool = S.tools[+e.key - 1][0]; S.cur = []; render(); }
+  };
+}
+function annClose() {
+  const S = annState;
+  // A double-click also fires two clicks: drop the duplicate vertices they added.
+  while (S.cur.length > 1 && Math.hypot(S.cur[S.cur.length - 1][0] - S.cur[S.cur.length - 2][0], S.cur[S.cur.length - 1][1] - S.cur[S.cur.length - 2][1]) < 2) S.cur.pop();
+  if (S.cur.length >= 3) { (S.ann[S.tool] = S.ann[S.tool] || []).push(S.cur); S.dirty = true; }
+  S.cur = []; drawAnn();
+}
+function annUndo() {
+  const S = annState, kind = S.tools.find(t => t[0] === S.tool)[2];
+  if (kind === 'poly') { if (S.cur.length) S.cur.pop(); else (S.ann[S.tool] || []).pop(); }
+  else (S.ann.points[S.tool] || []).pop();
+  S.dirty = true; drawAnn();
+}
+function annClearTool() {
+  const S = annState, kind = S.tools.find(t => t[0] === S.tool)[2];
+  if (kind === 'poly') S.ann[S.tool] = []; else S.ann.points[S.tool] = [];
+  S.cur = []; S.dirty = true; drawAnn();
+}
+function drawAnn() {
+  const S = annState, c = $('#annC');
+  if (!c || !S.im || !S.im.complete) return;
+  const x = c.getContext('2d'), k = c.width / 512;
+  x.drawImage(S.im, 0, 0, c.width, c.height);
+  for (const [key, , kind, col] of S.tools) {
+    x.strokeStyle = col; x.fillStyle = col; x.lineWidth = 2;
+    if (kind === 'poly') {
+      for (const poly of (S.ann[key] || [])) {
+        x.beginPath(); poly.forEach(([px, py], j) => j ? x.lineTo(px * k, py * k) : x.moveTo(px * k, py * k)); x.closePath();
+        x.globalAlpha = 0.18; x.fill(); x.globalAlpha = 1; x.stroke();
+      }
+    } else for (const [px, py] of ((S.ann.points || {})[key] || [])) { x.beginPath(); x.arc(px * k, py * k, 4, 0, 7); x.fill(); }
+    const cnt = $(`#cnt-${key}`);
+    if (cnt) cnt.textContent = kind === 'poly' ? (S.ann[key] || []).length + ' shapes' : ((S.ann.points || {})[key] || []).length + ' points';
+  }
+  if (S.cur.length) {
+    x.strokeStyle = S.tools.find(t => t[0] === S.tool)[3]; x.setLineDash([5, 4]); x.beginPath();
+    S.cur.forEach(([px, py], j) => j ? x.lineTo(px * k, py * k) : x.moveTo(px * k, py * k)); x.stroke(); x.setLineDash([]);
+  }
+}
+async function annSave(step, skip) {
+  const S = annState, img = S.mk.images[S.i];
+  if (S.cur.length >= 3) annClose();
+  try {
+    await api(`/api/ds/${ds}/masks/${img.image_id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(skip ? {skipped: true} : S.ann)});
+    img.annotated = true;
+  } catch (e) { $('#annMsg').textContent = 'Not saved: ' + e.message; return; }
+  annGo(step);
+}
+function annGo(step) {
+  const S = annState;
+  const n = S.i + step;
+  if (n >= S.mk.images.length) { annState = null; location.hash = 'data'; return; }
+  S.i = Math.max(0, n); S.ann = null; S.cur = []; S.dirty = false;
+  render();
+}
+
 // --- tables and export -------------------------------------------------------------------
 // cols: [key, label, kind] where kind is 'num'|'r'|'pct'|'text'|'bar'
 let tables = {};
@@ -714,6 +877,10 @@ function vbars(values, labels, color, title, opts = {}) {
 // --- Images & traits, Genetics ------------------------------------------------------
 async function pageData(m) {
   const [im, tr] = await Promise.all([api(`/api/ds/${ds}/stage/images`), api(`/api/ds/${ds}/stage/traits`)]);
+  let mk = null;
+  try { if (tr.decision) mk = await api(`/api/ds/${ds}/masks`); } catch (e) {}
+  let zk = null;
+  try { if (tr.decision) zk = await api(`/api/ds/${ds}/zoo`); } catch (e) {}
   const r = im.report || {};
   const traits = (tr.decision && tr.decision.traits) || [];
   const cands = (tr.report && tr.report.candidates) || [];
@@ -732,6 +899,8 @@ async function pageData(m) {
       ${table('drift', r.drift, [['grouping', 'Grouping'], ['label', 'Feature'], ['groups', 'Groups', 'num'], ['images', 'Images', 'num'], ['eta2', 'Between-group share', 'pct'], ['eta2', '', 'bar'], ['median_ratio', 'Max / min median', 'num', 2], ['flagged', 'Flagged']])}</div></div>` : ''}
     <div class="card" style="margin-top:12px"><div class="card-head"><h3>Traits scored</h3><div class="actions">${traits.length ? csvBtn('traits_scored') : ''}</div></div><div style="margin-top:10px">
     ${traits.length ? table('traits_scored', traits, [['label', 'Trait'], ['measured_name', 'Measured as'], ['unit', 'Unit'], ['imported_match', 'Imported match']]) : '<div class="empty">Run the traits stage.</div>'}</div></div>
+    ${maskCard(mk)}
+    ${zooCard(zk)}
     ${cands.length ? `<div class="card"><div class="card-head"><h3>All candidate measurements</h3><div class="actions">${csvBtn('candidates')}</div></div><div style="margin-top:10px">${table('candidates', cands, [['trait', 'Measurement'], ['cv', 'CV', 'num', 2], ['between_line_share', 'Between-line share', 'num', 2], ['best_match', 'Best imported match'], ['r_with_best_match', 'r', 'r']])}</div></div>` : ''}`;
 }
 async function pageGenetics(m) {

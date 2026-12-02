@@ -17,7 +17,7 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
 from .. import autopilot, llm, qc_checks as Q, settings
-from ..project import ROOT, STAGE_TITLES, STAGES, Dataset, _clean, list_datasets, read_json, write_json
+from ..project import ROOT, STAGE_TITLES, STAGES, Dataset, _clean, host_path, list_datasets, read_json, write_json
 from ..stages import base
 
 STATIC = Path(__file__).parent / 'static'
@@ -135,7 +135,7 @@ def new_dataset(body: dict = Body(...)):
                     zf.extractall(src / z.stem)
                 z.unlink()
     else:
-        src = Path((body.get('source') or '').strip())
+        src = host_path(body.get('source'))
     if not src.exists():
         raise HTTPException(400, f'source folder not found: {src}')
     # Where training runs, asked when the data is imported: 'local' (this computer),
@@ -368,6 +368,83 @@ def export(name: str, images: int = 0):
         z.writestr(f'{name}_results/config.json', json.dumps(ds.config(), indent=1))
     return Response(buf.getvalue(), media_type='application/zip',
                     headers={'Content-Disposition': f'attachment; filename="{name}_results{"_with_images" if images else ""}.zip"'})
+
+
+# --- mask check: human annotations against the trait recipe's masks ------------------------
+
+@app.get('/api/ds/{name}/masks')
+def masks_status(name: str):
+    from .. import mask_check
+    ds = _ds(name)
+    if not ds.scaled_metadata_path().exists():
+        raise HTTPException(409, 'prepare the images first')
+    st = mask_check.progress(ds)
+    st['images'] = [{**s, 'url': _url(ds.scaled_dir() / s['scaled_filename']),
+                     'annotated': (mask_check.ann_dir(ds) / f"{s['image_id']}.json").exists()}
+                    for s in mask_check.sample(ds)]
+    return _clean(st)
+
+
+@app.get('/api/ds/{name}/masks/{image_id}')
+def masks_get(name: str, image_id: str):
+    from .. import mask_check
+    return mask_check.load(_ds(name), _safe_name(image_id)) or {}
+
+
+@app.put('/api/ds/{name}/masks/{image_id}')
+def masks_put(name: str, image_id: str, body: dict = Body(...)):
+    from .. import mask_check
+    ds = _ds(name)
+    iid = _safe_name(image_id)
+    if iid not in {s['image_id'] for s in mask_check.sample(ds)}:
+        raise HTTPException(400, 'not one of the images to annotate')
+    return mask_check.save(ds, iid, body)
+
+
+@app.post('/api/ds/{name}/masks/score')
+def masks_score(name: str):
+    from .. import mask_check
+    try:
+        return _clean(mask_check.score(_ds(name)))
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+
+
+# --- segmentation zoo: which model segments each structure best ---------------------------
+
+@app.get('/api/ds/{name}/zoo')
+def zoo_status(name: str):
+    from .. import zoo
+    ds = _ds(name)
+    t = _jobs.get((ds.name, 'zoo'))
+    p = zoo.check_path(ds)
+    return _clean({'catalogue': zoo.catalogue(), 'running': bool(t and t.is_alive()),
+                   'result': json.loads(p.read_text()) if p.exists() else None,
+                   'fresh': zoo.saved_check(ds) is not None,
+                   'in_use': ((ds.config().get('traits') or {}).get('recipe') or {}).get('zoo') or []})
+
+
+@app.post('/api/ds/{name}/zoo/check')
+def zoo_check(name: str):
+    from .. import zoo
+    ds = _ds(name)
+    if not (ds.config().get('traits') or {}).get('recipe'):
+        raise HTTPException(409, 'run the traits stage first')
+
+    def job():
+        # Its own process: the models (about 2 GB on the GPU) are freed when it ends.
+        import subprocess
+        import sys
+        from ..project import PROJECT_ROOT
+        log = ds.stage_dir('traits') / 'zoo_check.log'
+        with open(log, 'w') as f:
+            r = subprocess.run([sys.executable, '-m', 'd2d.zoo', 'check', ds.name], cwd=PROJECT_ROOT,
+                               stdout=f, stderr=subprocess.STDOUT)
+        if r.returncode:
+            tail = log.read_text(errors='replace').strip().splitlines()[-1:] or ['failed']
+            zoo.check_path(ds).write_text(json.dumps({'error': tail[0][:300]}))
+    _background(ds, 'zoo', job)
+    return {'started': True}
 
 
 # --- settings ------------------------------------------------------------------------------

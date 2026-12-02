@@ -62,3 +62,13 @@ build/
 
 # pptxgenjs and its dependencies for the deck and poster builders (npm install).
 node_modules/
+
+# uv's package cache and the segmentation model zoo (weights, Hugging Face snapshots): downloads, not sources.
+.uv-cache/
+models/segmentation_zoo/
+
+# desktop app build files
+d2d/desktop/node_modules/
+d2d/desktop/dist/
+d2d/desktop/.cache/
+d2d/desktop/resources/

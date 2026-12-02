@@ -1,0 +1,60 @@
+{
+  "name": "d2d-desktop",
+  "productName": "DNA to Display",
+  "version": "0.1.0",
+  "description": "Desktop app for the DNA to Display pipeline: runs d2d in a Docker container and shows its dashboard.",
+  "main": "main.js",
+  "author": "Tyler Mitts",
+  "license": "UNLICENSED",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "dist:win": "electron-builder --win --x64",
+    "dist:linux": "electron-builder --linux AppImage --x64",
+    "dist:mac": "electron-builder --mac zip --x64 --arm64"
+  },
+  "devDependencies": {
+    "electron": "33.2.1",
+    "electron-builder": "25.1.8"
+  },
+  "build": {
+    "appId": "edu.missouri.d2d",
+    "productName": "DNA to Display",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "splash.html",
+      "package.json"
+    ],
+    "win": {
+      "target": [
+        "nsis",
+        "portable"
+      ],
+      "signAndEditExecutable": false,
+      "extraResources": [
+        {
+          "from": "resources/uv.exe",
+          "to": "uv.exe"
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    },
+    "linux": {
+      "target": "AppImage",
+      "category": "Science"
+    },
+    "mac": {
+      "target": "zip",
+      "category": "public.app-category.education"
+    },
+    "portable": {
+      "artifactName": "DNA-to-Display-portable.exe"
+    }
+  }
+}

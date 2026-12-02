@@ -68,9 +68,15 @@ def objects(m):
 
 
 def largest_object(m):
-    """The main subject alone (see objects)."""
+    """The main subject alone (see objects), with everything it encloses. A structure
+    separated from the subject's outer part by a thin gap (the stele inside a root's
+    cortex ring) is a separate object but lies within the subject's filled outline, so it
+    stays; legends and labels beside the subject do not."""
     lab, main, _ = objects(m)
-    return lab == main if main else m
+    if not main:
+        return m
+    from scipy import ndimage
+    return ndimage.binary_fill_holes(lab == main)
 
 
 def subject_mask(a, background=None, tol=0.12):
@@ -88,13 +94,24 @@ def subject_mask(a, background=None, tol=0.12):
     if panels:
         excl = ndimage.binary_dilation(np.isin(lab, panels), iterations=2)
         m = (d > max(tol, otsu(d[~excl]))) & ~excl | np.isin(lab, panels)
+    raw = m
     m = ndimage.binary_opening(m, iterations=1)
     lab, n = ndimage.label(m)
-    if n == 0:
-        return m
-    sizes = ndimage.sum(m, lab, range(1, n + 1))
+    sizes = ndimage.sum(m, lab, range(1, n + 1)) if n else np.zeros(0)
     keep = sizes >= max(4, 0.002 * m.size)            # drop dust
-    return np.isin(lab, np.flatnonzero(keep) + 1)
+    clean = np.isin(lab, np.flatnonzero(keep) + 1) if n else m
+    # Thin or fragmented subjects (a branched root system on black, hyphae): one or two
+    # pixels wide on the thumbnail and in many small pieces, so the opening and the dust
+    # filter together discard almost all of it. When they would remove over 80% of what
+    # was detected, the detection is the subject: keep it unopened, dropping only specks.
+    # Only on a plain background: on a textured one (EM, tissue) the same cleanup is what
+    # removes the texture.
+    plain = float(border_pixels(a).std(axis=0).mean()) < 0.03
+    if plain and raw.sum() >= 50 and clean.sum() < 0.2 * raw.sum():
+        lab, n = ndimage.label(raw)
+        sizes = ndimage.sum(raw, lab, range(1, n + 1))
+        return np.isin(lab, np.flatnonzero(sizes >= 4) + 1)
+    return clean
 
 
 def survey_one(path):
@@ -192,7 +209,7 @@ def contact_sheet(paths, out_path, labels=None, cols=6, cell=220, title=None):
             im = Image.new('RGB', (cell - 6, cell - 6), (230, 80, 80))
         x, y = (i % cols) * cell, top + (i // cols) * (cell + 18)
         sheet.paste(im, (x + (cell - im.size[0]) // 2, y + (cell - im.size[1]) // 2))
-        label = (labels[i] if labels else Path(p).stem)[:34]
+        label = str(labels[i] if labels else Path(p).stem)[:34]
         draw.text((x + 4, y + cell), label, fill='black')
     Path(out_path).parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path)

@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 
 from ..imaging import IMAGE_EXTENSIONS
-from ..project import write_json
+from ..project import host_path, write_json
 from .base import NOTES, Stage, array, boolean, number, obj, string
 
 # Covariates: columns of a per-line table that describe how or when a line was imaged
@@ -32,6 +32,8 @@ COVARIATE_HINT = re.compile(r'sex|gender|batch|date|plate|site|year|season|rep(l
 IMAGING_DATE_HINT = re.compile(r'experiment|imag|scan|acqui|photo|captur|measur|phenotyp|assay|session', re.I)
 ID_LIKE = re.compile(r'(^|[_\- ])(id|ids|key|uuid|hash)$|^id[_\- ]', re.I)
 NUMERIC_COVARIATE = re.compile(r'^(age|dose|days?|weeks?|batch|plate|rep|block|year)([_\- ]|$)|[_\- ](age|dose)$', re.I)
+# Bookkeeping counts in a trait table (how many plots or images a mean came from), not traits.
+COUNT_COLUMN = re.compile(r'^(n|num|count|number)[_\- ]?(plots?|images?|reps?|replicates?|obs|observations|samples?)$', re.I)
 MAX_LEVELS = 200
 MIN_GROUP_FOR_TEST = 4          # repeated-genotype designs: smaller groups stay wholly in training
 TABLE_EXTENSIONS = {'.csv', '.tsv', '.txt', '.parquet'}
@@ -57,30 +59,161 @@ def _read_table(path, nrows=None):
         df = pd.read_parquet(path)
         return df.head(nrows) if nrows else df
     opener = gzip.open if path.suffix == '.gz' else open
+    skip = 0                                # leading comment lines (R/qtl2 files start with '# ...')
     with opener(path, 'rt', errors='replace') as f:
         head = f.readline()
+        while head.startswith('#') and skip < 1000:
+            skip += 1
+            head = f.readline()
     sep = '\t' if head.count('\t') > head.count(',') else ','
-    return pd.read_csv(path, sep=sep, nrows=nrows, low_memory=False)
+    return pd.read_csv(path, sep=sep, nrows=nrows, low_memory=False, skiprows=skip)
 
 
 def _is_text(col):
     return pd.api.types.is_string_dtype(col) or pd.api.types.is_object_dtype(col)
 
 
+def _id_str(col):
+    """IDs as text. A numeric ID column with gaps is read as floats, and 6932.0 would never match
+    the line 6932: whole numbers are written without the decimal part."""
+    if pd.api.types.is_float_dtype(col):
+        return col.map(lambda v: str(int(v)) if pd.notna(v) and v == round(v) else ('' if pd.isna(v) else str(v)))
+    return col.astype(str)
+
+
+MAP_COLUMN = re.compile(r'^(chr|chrom|chromosome|pos|position|bp|cm|start|end|ref|alt|strand)$', re.I)
+MAX_PLOIDY = 8
+LETTER_MISSING = {'', '-', '--', 'N', 'NN', 'NA', 'NAN', 'NONE', '.', './.', '?', '0'}
+HET_LETTERS = {'H'}                     # R/qtl2 and MapMaker call heterozygotes H
+
+
+def _genotype_cells(df):
+    """The cells that can hold genotypes: every column but the first (IDs) and marker-map
+    columns (chromosome, position), which sit beside the lines in many marker x line files."""
+    return df[[c for c in df.columns[1:] if not MAP_COLUMN.match(str(c))]]
+
+
+def _letter_share(cells):
+    """Share of non-missing cells that are genotype letters: one-letter codes from a small
+    alphabet (A/B/H, B/D, nucleotides) or two-letter allele pairs (AA, AG)."""
+    v = cells.astype(str).to_numpy().ravel()
+    v = np.char.upper(np.char.strip(v.astype(str)))
+    v = v[~np.isin(v, list(LETTER_MISSING))]
+    if not len(v):
+        return 0.0
+    letters = np.char.isalpha(v) & (np.char.str_len(v) <= 2)
+    alphabet = set(''.join(np.unique(v[letters]))) if letters.any() else set()
+    return float(letters.mean()) if len(alphabet) <= 6 else 0.0
+
+
 def _looks_like_genotypes(df):
-    """Share of numeric cells in 0/1/2 (or -1/0/1) beyond the first column."""
-    num = df.iloc[:, 1:].apply(pd.to_numeric, errors='coerce')
-    if num.shape[1] < 20:
+    """Share of genotype cells and the format guess: dosages 0/1/2 (or -1/0/1), polyploid
+    dosages 0..k, founder/allele categories, or genotype letters."""
+    cells = _genotype_cells(df)
+    if cells.shape[1] < 20:
         return 0.0, None
+    num = cells.apply(pd.to_numeric, errors='coerce')
     vals = num.to_numpy().ravel()
     vals = vals[~np.isnan(vals)]
-    if not len(vals):
-        return 0.0, None
+    if len(vals) < 0.5 * cells.size:
+        share = _letter_share(cells)
+        return (share, 'matrix_letters') if share > 0 else (0.0, None)
     s012 = np.isin(vals, (0, 1, 2)).mean()
     sm1 = np.isin(vals, (-1, 0, 1)).mean()
+    whole = (vals == np.round(vals)) & (vals >= 0)
+    distinct = np.unique(vals[whole]) if whole.any() else np.array([])
+    if whole.mean() >= 0.95 and vals.max() > 2 and len(distinct) <= LONG_VALUE_MAX and max(s012, sm1) < 0.95:
+        # 0..k with 0 present: a polyploid's allele dosage (tetraploid 0-4), kept as a dosage.
+        # Codes without 0 (founders 1-8) are categories, one-hot encoded on reading: founder 8
+        # is not 8 x founder 1.
+        if distinct.min() == 0 and distinct.max() <= MAX_PLOIDY and len(distinct) >= 0.6 * (distinct.max() + 1):
+            return float(whole.mean()), 'matrix_dosage'
+        return float(whole.mean()), 'matrix_categorical'
     if s012 >= sm1:
         return float(s012), 'matrix_012'
     return float(sm1), 'matrix_minus1_1'
+
+
+def _letters_to_dosage(df):
+    """Genotype letters (lines x markers) -> dosage 0/1/2, -1 missing. Per marker, the most
+    common allele is the reference: a homozygous call of it is 0, of the other allele 2, and a
+    heterozygote (H, or a pair of two different letters) 1. A third allele counts as non-reference."""
+    a = np.char.upper(np.char.strip(df.astype(str).to_numpy().astype(str)))
+    tokens, inv = np.unique(a, return_inverse=True)
+    inv = inv.reshape(a.shape)
+    chars = sorted({ch for t in tokens if t not in LETTER_MISSING and t not in HET_LETTERS for ch in t})
+    copies = {}                         # token -> copies of each allele character
+    for c in chars:
+        lut = np.zeros(len(tokens), np.int8)
+        for i, t in enumerate(tokens):
+            if t in LETTER_MISSING or t in HET_LETTERS:
+                lut[i] = 1 if t in HET_LETTERS else 0
+            elif len(t) == 1:
+                lut[i] = 2 if t == c else 0
+            else:
+                lut[i] = t.count(c)
+        copies[c] = lut[inv]
+    missing = np.isin(tokens, list(LETTER_MISSING))[inv]
+    het = np.isin(tokens, list(HET_LETTERS))[inv]
+    count = np.stack([np.where(missing | het, 0, copies[c]).sum(0) for c in chars])   # chars x markers
+    ref = count.argmax(0)
+    x = np.full(a.shape, -1, np.int8)
+    for k, c in enumerate(chars):
+        cols = ref == k
+        if cols.any():
+            x[:, cols] = 2 - copies[c][:, cols]
+    x[het] = 1
+    x[missing] = -1
+    return x
+
+
+LONG_VALUE_MAX = 16       # at most this many distinct values: dosages or founder/allele categories
+
+
+def _looks_long(df):
+    """A long genotype table: a few columns, two or more text columns (markers, lines,
+    maybe chromosome) and one value column with few distinct values - dosages 0/1/2, or
+    categories such as founder codes 1-8 or founder pairs. Returns its description or None."""
+    if not 3 <= df.shape[1] <= 8 or len(df) < 100:
+        return None
+    text = [str(c) for c in df.columns if _is_text(df[c])]
+    if len(text) < 2:
+        return None
+    best = None
+    for c in df.columns:
+        v = df[c].dropna()
+        n = v.nunique()
+        if not 2 <= n <= LONG_VALUE_MAX or len(v) < 100:
+            continue
+        num = pd.to_numeric(v, errors='coerce')
+        if num.notna().all():
+            if not np.allclose(num, np.round(num)):
+                continue
+            kind = 'dosage' if set(np.unique(num)) <= {0, 1, 2} else 'categorical'
+        elif _is_text(v) and v.astype(str).str.len().max() <= 24:
+            kind = 'categorical'
+        else:
+            continue
+        if str(c).lower() in ('chrom', 'chr', 'chromosome'):
+            continue
+        cand = {'value_column': str(c), 'kind': kind, 'categories': sorted(map(str, v.unique()))[:LONG_VALUE_MAX],
+                'text_columns': [t for t in text if t != str(c)]}
+        if best is None or ('genotype' in str(c).lower() or 'value' in str(c).lower()):
+            best = cand
+    if best and len(best['text_columns']) == 1 and not re.search(r'geno|allele|call|dosage|founder|snp',
+                                                                   best['value_column'], re.I):
+        return None             # one ID column and a category: a phenotype table, not genotypes
+    return best if best and len(best['text_columns']) >= 1 else None
+
+
+def _common_suffix(values):
+    """A suffix shared by at least 90% of IDs after their last _ or - ('_TC' in MEMA004_TC)."""
+    vals = [str(v) for v in values]
+    tails = pd.Series([v[max(v.rfind('_'), v.rfind('-')):] for v in vals if ('_' in v or '-' in v)])
+    if len(tails) < 0.9 * len(vals) or not len(tails):
+        return ''
+    top, n = tails.value_counts().index[0], tails.value_counts().iloc[0]
+    return top if n >= 0.9 * len(vals) and 1 < len(top) <= 8 else ''
 
 
 def _id_column(df):
@@ -98,6 +231,28 @@ class Intake(Stage):
     effort = 'high'      # the one genuinely open-ended judgement in the pipeline
 
     def needs_agent(self, ds, report, default):
+        geno_tables = [t for t in report['tables'] if t.get('genotype_like', 0) > 0.9]
+        if len(geno_tables) >= 2:
+            same = [t for t in geno_tables if set(t['columns'][1:]) == set(geno_tables[0]['columns'][1:])]
+            if len(same) >= 2:
+                return True, (f'genotypes are split over {len(same)} files with the same lines (one per '
+                              'chromosome?): the agent can write an adapter that joins them')
+        if len(report['vcf_files']) > 1:
+            return True, (f"{len(report['vcf_files'])} VCF files (one per sample or per chromosome?): intake reads "
+                          'one VCF, so the agent writes an adapter that joins them')
+        if default['genotypes'].get('format') == 'matrix_dosage':
+            return True, ('the genotype values run 0..k beyond 2: confirm a polyploid dosage (and its ploidy) '
+                          'rather than founder or allele categories')
+        if not default['genotypes']['path'] and not report['vcf_files'] and not report['hapmap_files'] \
+                and not any(t.get('genotype_like', 0) > 0.9 or t.get('long_format') for t in report['tables']):
+            if report.get('unrecognised_files'):
+                return True, ('files that may hold genotypes are in a format intake does not read: the agent '
+                              'can write an adapter for them (or confirm the dataset is images only)')
+            wide = [t['path'] for t in report['tables'] if t.get('n_columns', 0) >= 50 or 'error' in t]
+            if wide:
+                return True, (f'no recognised genotype file, but {", ".join(wide[:3])} is wide or unreadable: '
+                              'the agent checks whether it holds genotypes before treating the dataset as images only')
+            return False, 'no genotype file: an images-only dataset (image preparation and traits only)'
         m = [x for x in report['image_name_mappings'] if x.get('to_genotypes', True)]
         if not m or not default['genotypes']['path']:
             return True, 'no image-to-line mapping reaches the genotype IDs, or no genotype file'
@@ -127,10 +282,10 @@ class Intake(Stage):
 
     def analyze(self, ds):
         cfg = ds.config()
-        src = Path(cfg.get('source', ''))
+        src = host_path(cfg.get('source', ''))
         if not src.exists():
             raise SystemExit(f'source folder not found: {src}')
-        images, tables, vcfs, hapmaps, other = [], [], [], [], Counter()
+        images, tables, vcfs, hapmaps, other, unknown = [], [], [], [], Counter(), []
         for p in src.rglob('*'):
             if not p.is_file():
                 continue
@@ -146,6 +301,8 @@ class Intake(Stage):
                 tables.append(p)
             else:
                 other[suf or p.name] += 1
+                if suf in GENETIC_LIKE or p.stat().st_size > 1e5:
+                    unknown.append(p)
         if not images:
             raise SystemExit(f'no images (png, jpg, tif, bmp) found under {src}')
 
@@ -161,13 +318,17 @@ class Intake(Stage):
                 table_reports.append({'path': _rel(t, src), 'error': str(e)})
                 continue
             geno_share, geno_fmt = _looks_like_genotypes(head)
+            try:
+                long_fmt = _looks_long(_read_table(t, nrows=5000)) if geno_share < 0.9 else None
+            except Exception:  # noqa: BLE001
+                long_fmt = None
             idc = _id_column(head)
             numeric = [str(c) for c in head.columns if pd.api.types.is_numeric_dtype(head[c])]
             table_reports.append({
                 'path': _rel(t, src), 'size_mb': round(t.stat().st_size / 1e6, 2),
                 'n_columns': int(head.shape[1]), 'columns': [str(c) for c in head.columns[:40]],
                 'id_column_guess': idc, 'numeric_columns': numeric[:40],
-                'genotype_like': round(geno_share, 3), 'genotype_format_guess': geno_fmt,
+                'genotype_like': round(geno_share, 3), 'genotype_format_guess': geno_fmt, 'long_format': long_fmt,
                 'head': head.iloc[:4, :12].astype(str).values.tolist(),
             })
 
@@ -184,10 +345,21 @@ class Intake(Stage):
             if tr['genotype_like'] > 0.9 and tr['n_columns'] > 50:
                 id_sets[tr['path'] + '::rows'] = set(df.iloc[:, 0].astype(str))
                 id_sets[tr['path'] + '::columns'] = set(map(str, df.columns[1:]))
+            elif tr.get('long_format'):
+                for c in tr['long_format']['text_columns']:
+                    ids = set(df[c].astype(str).unique())
+                    id_sets[f"{tr['path']}::{c}::long"] = ids
+                    suf = _common_suffix(list(ids)[:5000])
+                    if suf:
+                        id_sets[f"{tr['path']}::{c}::long::strip{suf}"] = {i[:-len(suf)] if i.endswith(suf) else i for i in ids}
             else:
                 for c in df.columns:
                     if _is_text(df[c]):
                         id_sets[f"{tr['path']}::{c}"] = set(df[c].astype(str))
+                # Numeric line IDs (mice numbered 1, 4, 5 ...) are IDs too.
+                idc = tr['id_column_guess']
+                if idc in df.columns and not _is_text(df[idc]):
+                    id_sets[f"{tr['path']}::{idc}"] = set(df[idc].astype(str))
         for v in vcfs[:3]:
             id_sets[_rel(v, src) + '::samples'] = set(_vcf_samples(v))
 
@@ -206,7 +378,7 @@ class Intake(Stage):
                                      'images_matched': hit, 'share': round(hit / len(vals), 3)})
         # The genotype IDs. A mapping only helps if it ends there: image names that match
         # an image table's file column still need that table's line column.
-        geno_keys = [k for k in id_sets if k.endswith(('::rows', '::columns', '::samples'))]
+        geno_keys = [k for k in id_sets if k.endswith(('::rows', '::columns', '::samples')) or '::long' in k]
         geno_ids = set().union(*(id_sets[k] for k in geno_keys)) if geno_keys else set()
         for m in mappings:
             m['to_genotypes'] = m['ids_from'] in geno_keys
@@ -261,6 +433,7 @@ class Intake(Stage):
             'vcf_files': [_rel(v, src) for v in vcfs],
             'hapmap_files': [_rel(h, src) for h in hapmaps],
             'other_files': dict(other.most_common(15)),
+            'unrecognised_files': [_preview(f, src) for f in sorted(unknown, key=lambda f: -f.stat().st_size)[:12]],
             'image_name_mappings': mappings[:15],
             'covariate_candidates': covariates,
         }
@@ -279,9 +452,30 @@ class Intake(Stage):
             }),
             'genotypes': obj({
                 'path': string('Relative path of the genotype file.'),
-                'format': string(enum=['matrix_012', 'matrix_minus1_1', 'vcf', 'hapmap']),
-                'orientation': string(enum=['lines_as_rows', 'markers_as_rows']),
-                'id_column': string('Column holding line IDs (lines_as_rows) or marker IDs.'),
+                'format': string(enum=['matrix_012', 'matrix_minus1_1', 'matrix_dosage', 'matrix_letters',
+                                       'matrix_categorical', 'vcf', 'hapmap', 'long_012', 'long_categorical', 'adapter'],
+                                 description='matrix_dosage: allele dosage 0..ploidy (a tetraploid is 0-4). '
+                                             'matrix_letters: genotype letters (A/B/H, B/D, AA/AG/GG; H = '
+                                             'heterozygote), the commonest allele per marker becoming 0. '
+                                             'long_*: one row per marker and line. *_categorical: the value is a '
+                                             'category (founder code, founder pair, allele): each category becomes '
+                                             'its own 0/2 column per marker. adapter: none of these fits; write '
+                                             'adapter_code (the contract is in d2d/genotype_adapters.py) and '
+                                             'spot_checks, and leave path "" unless one file holds everything.'),
+                'adapter_code': string('Format "adapter" only: Python source defining load(source) -> dict with '
+                                       'lines, markers, values, kind (dosage | categorical | probability), optional '
+                                       'ploidy, categories, chr, pos. Reading libraries only (numpy, pandas, gzip, '
+                                       'struct, re, csv, json, pathlib, h5py, pyarrow, scipy); no writing. "" otherwise.'),
+                'spot_checks': array(obj({'line': string(), 'marker': string(), 'value': string()}),
+                                     'Format "adapter" only: at least 5 genotype values you read straight from the '
+                                     'raw file (not through the adapter), with their line and marker IDs as the '
+                                     'adapter names them. d2d checks the adapter returns the same values.'),
+                'orientation': string(enum=['lines_as_rows', 'markers_as_rows', 'long']),
+                'id_column': string('Column holding line IDs (lines_as_rows or long) or marker IDs.'),
+                'marker_column': string('long formats: the marker (gene, SNP) column; "" otherwise.'),
+                'value_column': string('long formats: the dosage or category column; "" otherwise.'),
+                'id_strip_suffix': string('A suffix to remove from every genotype line ID so it matches the image '
+                                          'names, e.g. "_TC" in MEMA004_TC; "" if none.'),
                 'marker_map_path': string('"" if there is none or it is inside the VCF/HapMap.'),
                 'marker_map_snp_column': string(), 'chr_column': string(), 'pos_column': string(),
             }),
@@ -329,9 +523,25 @@ class Intake(Stage):
             g = {'path': geno['path'], 'format': geno['genotype_format_guess'] or 'matrix_012',
                  'orientation': 'markers_as_rows' if rows_match else 'lines_as_rows',
                  'id_column': geno['id_column_guess']}
+        elif best and '::long' in best['ids_from']:
+            path, idc = best['ids_from'].split('::')[:2]
+            lt = next(t for t in tables if t['path'] == path)
+            lf = lt['long_format']
+            others = [c for c in lf['text_columns'] if c != idc and c.lower() not in ('chrom', 'chr', 'chromosome')]
+            g = {'path': path, 'format': 'long_012' if lf['kind'] == 'dosage' else 'long_categorical',
+                 'orientation': 'long', 'id_column': idc, 'marker_column': others[0] if others else '',
+                 'value_column': lf['value_column'],
+                 'id_strip_suffix': best['ids_from'].split('::strip', 1)[1] if '::strip' in best['ids_from'] else ''}
         else:
             g = {'path': '', 'format': 'matrix_012', 'orientation': 'lines_as_rows', 'id_column': ''}
+        for k in ('marker_column', 'value_column', 'id_strip_suffix', 'adapter_code'):
+            g.setdefault(k, '')
+        g.setdefault('spot_checks', [])
         g.update(marker_map_path='', marker_map_snp_column='', chr_column='', pos_column='')
+        if g['format'].startswith('long'):           # chromosome and position inside the long table
+            cols = {c.lower(): c for c in next(t for t in tables if t['path'] == g['path'])['columns']}
+            g.update(chr_column=cols.get('chrom', cols.get('chr', '')),
+                     pos_column=cols.get('start', cols.get('pos', cols.get('position', ''))))
         maps = [t for t in tables if {'chr', 'pos'} <= {c.lower() for c in t['columns']}
                 or {'chrom', 'pos'} <= {c.lower() for c in t['columns']}]
         if maps and g['format'].startswith('matrix'):
@@ -341,15 +551,28 @@ class Intake(Stage):
                      chr_column=cols.get('chr', cols.get('chrom', '')), pos_column=cols.get('pos', ''))
         # A trait table: mostly numeric, not the genotype table, IDs that match lines.
         trait = {'path': '', 'id_column': '', 'level': 'none', 'columns': []}
+        ranked = []
         for t in tables:
             if t is geno or t['genotype_like'] > 0.9 or t in maps or len(t['numeric_columns']) < 1:
                 continue
+            # A line x line matrix (kinship, relatedness): its row IDs are also its column names.
+            row_ids = {str(r[0]) for r in t.get('head', [])}
+            if row_ids and len(row_ids & set(t['columns'])) >= max(1, len(row_ids) // 2):
+                continue
             idc = t['id_column_guess']
             if t.get('id_overlap_with_lines', 0) > 0.5 or (best and best['ids_from'] == f"{t['path']}::{idc}"):
-                trait = {'path': t['path'], 'id_column': idc, 'level': 'line',
-                         'columns': [c for c in t['numeric_columns'] if c != idc and not ID_LIKE.search(c)
-                                     and not NUMERIC_COVARIATE.search(c)][:30]}
-                break
+                cols = [c for c in t['numeric_columns'] if c != idc and not ID_LIKE.search(c)
+                        and not NUMERIC_COVARIATE.search(c) and not COUNT_COLUMN.search(c)][:30]
+                if not cols:
+                    continue
+                name = t['path'].lower()
+                score = (3 * any(k in name for k in ('pheno', 'trait', 'mean', 'measure'))
+                         - 3 * any(k in name for k in ('kinship', 'relat', 'grm'))
+                         - 2 * any(k in name for k in ('cross', 'covar', 'founder', 'info', 'pedigree'))
+                         - 2 * any(k in name for k in ('answer_key', 'genetic_value', 'truth')))  # simulation truth: after observed phenotypes
+                ranked.append((score, len(cols), {'path': t['path'], 'id_column': idc, 'level': 'line', 'columns': cols}))
+        if ranked:
+            trait = max(ranked, key=lambda r: (r[0], r[1]))[2]
         split = {'method': 'random', 'test_fraction': 0.15, 'table_path': '', 'line_column': '',
                  'split_column': '', 'test_value': 'test', 'ensure_coverage': True}
         for t in tables:
@@ -399,14 +622,16 @@ class Intake(Stage):
                 'pick the one the images were taken on.')
 
     def apply(self, ds, d):
-        src = Path(ds.config()['source'])
+        src = host_path(ds.config()['source'])
         base = src / d['image_subfolder'] if d['image_subfolder'] else src
         exts = {e.lower() if e.startswith('.') else '.' + e.lower() for e in d['image_extensions']}
         paths = sorted(p for p in base.rglob('*') if p.is_file() and p.suffix.lower() in exts
                        and not any(x.lower() in _rel(p, src).lower() for x in d['exclude_patterns'] if x))
+        if not d['genotypes']['path'] and d['genotypes'].get('format') != 'adapter':
+            return _images_only(ds, d, src, paths)
 
         # Genotypes -> lines x markers, 0/1/2, -1 missing.
-        lines, markers, dosage, snp_map = _load_genotypes(src, d['genotypes'])
+        lines, markers, dosage, snp_map = _load_genotypes(src, d['genotypes'], ds=ds)
         ds.genetic_dir.mkdir(parents=True, exist_ok=True)
         frame = pd.DataFrame(dosage, index=pd.Index(lines, name='line'), columns=markers)
         groups = _genotype_groups(frame)         # before covariates: lines with identical genotypes
@@ -429,7 +654,7 @@ class Intake(Stage):
         if d['line_id']['method'] == 'table':
             t = _read_table(src / d['line_id']['table_path'])
             name_to_line = dict(zip(t[d['line_id']['table_filename_column']].astype(str).map(_fname),
-                                    t[d['line_id']['table_line_column']].astype(str)))
+                                    _id_str(t[d['line_id']['table_line_column']])))
             line_of = lambda p: name_to_line.get(p.name, name_to_line.get(p.stem))  # noqa: E731
         else:
             rx = re.compile(d['line_id']['regex'])
@@ -472,7 +697,7 @@ class Intake(Stage):
                 out = out.dropna(subset=['image_id']).merge(index[['image_id', 'line']], on='image_id')
             else:
                 out = out.rename(columns={d['traits']['id_column']: 'line'})
-                out['line'] = out['line'].astype(str)
+                out['line'] = _id_str(out['line'])
             out.to_csv(ds.traits_path, index=False)
             n_traits = len(cols)
 
@@ -537,6 +762,26 @@ class Intake(Stage):
                 'images': len(index), 'lines': len(imaged), 'markers': len(markers),
                 'covariate_columns': int(len(cov_cols.columns)), 'unmatched_images': len(unmatched),
                 'traits': n_traits, 'split_coverage': coverage}
+
+
+def _images_only(ds, d, src, paths):
+    """No genotypes: every image is its own line, all in training. Image preparation and the
+    traits stage (measurement, segmentation models, mask check) work as usual; the genetic
+    stages have nothing to run on."""
+    rows = [{'image_id': f'{_slug(p.stem)}_{i:06d}', 'line': f'{_slug(p.stem)}_{i:06d}', 'relpath': _rel(p, src),
+             'source_path': str(p), 'pixel_size_um': d['pixel_size']['um_per_px'] or np.nan}
+            for i, p in enumerate(paths)]
+    if not rows:
+        raise SystemExit('no images to use')
+    index = pd.DataFrame(rows)
+    ds.metadata_dir.mkdir(parents=True, exist_ok=True)
+    index.to_csv(ds.image_index_path, index=False)
+    pd.DataFrame({'line': index.line, 'split_random': 'train'}).to_csv(ds.split_path, index=False)
+    ds.update_config(pipeline={'splits': ['split_random'], 'has_traits': False, 'images_only': True,
+                               'pixel_size_um': d['pixel_size']['um_per_px'] or None})
+    write_json(ds.stage_dir('intake') / 'summary.json', {'images': len(index), 'images_only': True})
+    return {'summary': f'{len(index)} images, no genotypes (images-only: preparation and traits)',
+            'images': len(index), 'lines': len(index), 'markers': 0, 'images_only': True}
 
 
 def _parse_dates(s):
@@ -628,7 +873,9 @@ def _vcf_samples(path):
     return []
 
 
-def _load_genotypes(src, g):
+def _load_genotypes(src, g, ds=None):
+    if g['format'] == 'adapter':
+        return _load_with_adapter(src, g, ds)
     path = src / g['path']
     if not g['path'] or not path.exists():
         raise SystemExit(f'genotype file not found: {g["path"]!r}')
@@ -636,17 +883,45 @@ def _load_genotypes(src, g):
         return _read_vcf(path)
     if g['format'] == 'hapmap':
         return _read_hapmap(path)
+    if g['format'].startswith('long'):
+        return _read_long(path, g)
     df = _read_table(path)
     idc = g['id_column'] if g['id_column'] in df.columns else df.columns[0]
     df = df.set_index(idc)
+    inline_map = None
     if g['orientation'] == 'markers_as_rows':
+        # Chromosome and position columns beside the lines: the marker map, not lines.
+        mc = [c for c in df.columns if MAP_COLUMN.match(str(c))]
+        if mc:
+            names = {str(c).lower(): c for c in mc}
+            chr_c = next((names[k] for k in ('chr', 'chrom', 'chromosome') if k in names), None)
+            pos_c = next((names[k] for k in ('pos', 'position', 'bp', 'start') if k in names), None)
+            inline_map = pd.DataFrame({'snp': df.index.astype(str),
+                                       'chr': df[chr_c].astype(str).values if chr_c else 0,
+                                       'pos': pd.to_numeric(df[pos_c], errors='coerce').values if pos_c else -1})
+            df = df.drop(columns=mc)
         df = df.T
     lines = [str(x) for x in df.index]
     markers = [str(c) for c in df.columns]
-    x = df.apply(pd.to_numeric, errors='coerce').to_numpy(dtype=np.float32)
-    if g['format'] == 'matrix_minus1_1':
-        x = x + 1
-    x = np.where(np.isnan(x), -1, np.clip(np.round(x), 0, 2)).astype(np.int8)
+    if g['format'] == 'matrix_categorical':
+        from ..genotype_adapters import onehot
+        raw = df.apply(pd.to_numeric, errors='coerce').to_numpy(dtype=np.float32)
+        labels = sorted(int(v) for v in np.unique(raw[np.isfinite(raw)]))
+        lut = {v: i for i, v in enumerate(labels)}
+        codes = np.full(raw.shape, -1, np.int16)
+        ok = np.isfinite(raw)
+        codes[ok] = np.vectorize(lambda v: lut[int(v)])(raw[ok])
+        cols, x, keep = onehot(codes, markers, labels)
+        return lines, cols, x, pd.DataFrame({'snp': cols, 'chr': 0, 'pos': keep})
+    if g['format'] == 'matrix_letters':
+        x = _letters_to_dosage(df)
+    else:
+        x = df.apply(pd.to_numeric, errors='coerce').to_numpy(dtype=np.float32)
+        if g['format'] == 'matrix_minus1_1':
+            x = x + 1
+        # Polyploid dosages keep their range (0..ploidy): the encoders standardise each marker.
+        top = int(min(np.nanmax(x), MAX_PLOIDY)) if g['format'] == 'matrix_dosage' and np.isfinite(x).any() else 2
+        x = np.where(np.isnan(x), -1, np.clip(np.round(x), 0, top)).astype(np.int8)
     if g['marker_map_path']:
         m = _read_table(src / g['marker_map_path'])
         m = m.rename(columns={g['marker_map_snp_column']: 'snp', g['chr_column']: 'chr', g['pos_column']: 'pos'})
@@ -654,9 +929,117 @@ def _load_genotypes(src, g):
         snp_map = pd.DataFrame({'snp': markers}).merge(m[['snp', 'chr', 'pos']], on='snp', how='left')
         snp_map['chr'] = snp_map['chr'].fillna(0)
         snp_map['pos'] = snp_map['pos'].fillna(-1)
+    elif inline_map is not None:
+        snp_map = inline_map.reset_index(drop=True)
     else:
         snp_map = pd.DataFrame({'snp': markers, 'chr': 0, 'pos': np.arange(len(markers))})
     return lines, markers, x, snp_map
+
+
+GENETIC_LIKE = {'.bed', '.bim', '.fam', '.pgen', '.pvar', '.psam', '.bgen', '.npy', '.npz', '.h5', '.hdf5',
+                '.rds', '.rdata', '.geno', '.ped', '.map', '.gds', '.zarr', '.txt', '.dat'}
+
+
+def _preview(path, src):
+    """What an unrecognised file looks like, for the agent: size and its first bytes (text, or hex)."""
+    with path.open('rb') as f:
+        head = f.read(600)
+    try:
+        shown = chr(10).join(head.decode('utf-8').splitlines()[:8])[:500]
+        kind = 'text'
+    except UnicodeDecodeError:
+        shown, kind = head[:48].hex(' '), 'binary'
+    return {'path': _rel(path, src), 'size_mb': round(path.stat().st_size / 1e6, 3), 'kind': kind, 'head': shown}
+
+
+def _kinship(src):
+    """A line x line relatedness matrix shipped with the dataset (its row IDs are also its
+    column names), to check an adapter's genotypes against; None if there is none."""
+    for p in sorted(src.rglob('*')):
+        if not p.is_file() or p.suffix.lower() not in TABLE_EXTENSIONS or p.stat().st_size > 5e8:
+            continue
+        try:
+            head = _read_table(p, nrows=5)
+        except Exception:  # noqa: BLE001
+            continue
+        if head.shape[1] > 10 and len({str(v) for v in head.iloc[:, 0]} & {str(c) for c in head.columns}) >= 3:
+            k = _read_table(p).set_index(head.columns[0])
+            k.index, k.columns = k.index.astype(str), k.columns.astype(str)
+            return k.apply(pd.to_numeric, errors='coerce')
+    return None
+
+
+def _load_with_adapter(src, g, ds):
+    """Genotypes through the agent's adapter: static check, its own process, verification, then
+    d2d's table. A failed check stops intake with the report, for the agent to fix the adapter."""
+    from .. import genotype_adapters as GA
+    workdir = (ds.dataset_dir if ds is not None else src) / 'adapter'
+    try:
+        result = GA.run(g.get('adapter_code') or '', src, workdir)
+    except Exception as e:  # noqa: BLE001
+        raise SystemExit(f'genotype adapter: {e}')
+    report = GA.verify(result, g.get('spot_checks') or [], _kinship(src))
+    write_json(workdir / 'verification.json', report)
+    if not report['ok']:
+        failed = [f"{c['check']}: {c['detail']}" for c in report['checks'] if not c['ok']]
+        raise SystemExit('genotype adapter failed verification: ' + ' | '.join(failed))
+    lines, cols, x, snp_map = GA.to_matrix(result)
+    suf = g.get('id_strip_suffix') or ''
+    if suf:
+        lines = [l[:-len(suf)] if l.endswith(suf) else l for l in lines]
+    return lines, cols, x, snp_map
+
+
+def _read_long(path, g):
+    """One row per (marker, line) -> lines x markers. A dosage table gives 0/1/2 directly;
+    a categorical one (founder codes, founder pairs) becomes one 0/2 column per marker and
+    category, kept when the category is neither absent nor universal."""
+    df = _read_table(path)
+    ids = df[g['id_column']].astype(str)
+    suf = g.get('id_strip_suffix') or ''
+    if suf:
+        ids = ids.where(~ids.str.endswith(suf), ids.str[:-len(suf)])
+    li, lines = pd.factorize(ids, sort=True)
+    mi, markers = pd.factorize(df[g['marker_column']].astype(str), sort=False)
+    nl, nm = len(lines), len(markers)
+    if g['format'] == 'long_012':
+        x = np.full((nl, nm), -1, np.int8)
+        v = pd.to_numeric(df[g['value_column']], errors='coerce').to_numpy()
+        ok = np.isfinite(v)
+        x[li[ok], mi[ok]] = np.clip(np.round(v[ok]), 0, 2).astype(np.int8)
+        cols = [str(m) for m in markers]
+        keep_marker = np.arange(nm)
+    else:
+        ci, cats = pd.factorize(df[g['value_column']].astype(str), sort=True)
+        codes = np.full((nl, nm), -1, np.int16)
+        codes[li, mi] = ci
+        blocks, cols, keep_marker = [], [], []
+        for k, cat in enumerate(cats):
+            has = codes == k
+            n = has.sum(0)
+            use = np.flatnonzero((n >= 2) & (n <= nl - 2))      # informative: some lines carry it, some not
+            if not len(use):
+                continue
+            col = np.where(has[:, use], 2, 0).astype(np.int8)
+            col[codes[:, use] < 0] = -1
+            blocks.append(col)
+            cols += [f'{markers[j]}|{cat}' for j in use]
+            keep_marker += list(use)
+        x = np.hstack(blocks) if blocks else np.zeros((nl, 0), np.int8)
+        keep_marker = np.asarray(keep_marker, int)
+    chr_ = pos = None
+    if g.get('chr_column') and g['chr_column'] in df:
+        first = df.drop_duplicates(g['marker_column']).set_index(g['marker_column'])
+        chrs = first[g['chr_column']].astype(str).str.replace('^chr', '', regex=True, case=False)
+        chr_ = chrs.reindex([str(m) for m in markers]).to_numpy()
+        if g.get('pos_column') and g['pos_column'] in first:
+            pos = pd.to_numeric(first[g['pos_column']], errors='coerce').reindex([str(m) for m in markers]).to_numpy()
+    snp_map = pd.DataFrame({'snp': cols,
+                            'chr': chr_[keep_marker] if chr_ is not None else 0,
+                            'pos': pos[keep_marker] if pos is not None else np.arange(len(cols))})
+    snp_map['chr'] = snp_map['chr'].fillna(0)
+    snp_map['pos'] = snp_map['pos'].fillna(-1)
+    return [str(l) for l in lines], cols, x, snp_map
 
 
 def _read_vcf(path):

@@ -32,6 +32,21 @@ APP_DIR = Path(__file__).resolve().parent                 # d2d/
 PROJECT_ROOT = APP_DIR.parent                             # the repository: code/ and models/ are read only
 ROOT = Path(os.environ.get('D2D_WORKSPACE', APP_DIR / 'workspace')).resolve()
 
+
+def host_path(p):
+    """A path the user typed, as this process can open it. In the desktop app d2d runs in a
+    container that sees the user's folders where the app mounted them; D2D_PATH_MAP lists
+    those mounts as host=container pairs separated by ';', e.g. 'E:/Data=/data/0'. Outside a
+    container (no map) the path is returned unchanged."""
+    raw = str(p or '').strip()
+    for pair in filter(None, os.environ.get('D2D_PATH_MAP', '').split(';')):
+        host, _, inside = pair.partition('=')
+        h = host.replace(chr(92), '/').rstrip('/')
+        r = raw.replace(chr(92), '/')
+        if h and (r.lower() == h.lower() or r.lower().startswith(h.lower() + '/')):
+            return Path(inside.rstrip('/') + r[len(h):])
+    return Path(raw)
+
 STAGES = ('intake', 'images', 'traits', 'genetics', 'training', 'qc', 'analysis')
 STAGE_TITLES = {
     'intake': 'Organize the dataset',

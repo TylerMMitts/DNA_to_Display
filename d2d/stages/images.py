@@ -163,7 +163,7 @@ class Images(Stage):
     effort = 'medium'
 
     def analyze(self, ds):
-        index = pd.read_csv(ds.image_index_path)
+        index = pd.read_csv(ds.image_index_path, dtype={'line': str, 'genotype': str})
         stats = pd.DataFrame(survey(index.source_path.tolist()))
         stats.insert(0, 'image_id', index.image_id.values)
         stats['line'] = index.line.values
@@ -203,6 +203,8 @@ class Images(Stage):
         # The usual polarity, when nearly every image agrees on it; otherwise no polarity test.
         polarity = (np.sign(sv_all.median()) if len(sv_all) and (np.sign(sv_all) == np.sign(sv_all.median())).mean() > 0.97
                     else np.nan)
+        typical_fraction = (ok.subject_fraction.groupby(groups).median().to_dict()
+                            if 'subject_fraction' in ok else {})
         reasons, severe = {}, set()
         for idx, row in ok.iterrows():
             zi = z.loc[idx]
@@ -226,7 +228,11 @@ class Images(Stage):
                 r.insert(0, 'inverted: subject ' + ('darker' if sv < 0 else 'lighter') + ' than its background, '
                          'unlike the rest')
                 severe.add(row.image_id)
-            if row.get('subject_fraction', 0) < 0.003:
+            # Blank: almost nothing in the frame, and far less than this dataset's images usually
+            # hold. Thin, branched subjects (whole root systems on black) normally fill only
+            # ~0.2% of the frame, so an absolute threshold alone would discard every image.
+            frac = row.get('subject_fraction', 0) or 0
+            if frac < 0.003 and frac < 0.2 * typical_fraction.get(groups.loc[idx], 1.0):
                 r.insert(0, 'blank: no subject found')
                 severe.add(row.image_id)
             if r:
@@ -389,7 +395,26 @@ class Images(Stage):
                                         for r in flagged_drift) else ''
         intensity = 'per_image' if any(r['feature'] != 'size' for r in flagged_drift) else 'none'
         canvas = report.get('canvas_px_main_object') if keep == 'largest' else report['canvas_px_suggested']
-        return {
+        # A field of view (tissue section, cells, EM, a tray of plants) has no one subject on a
+        # plain background: no object dominates, there is no legend panel, and content runs
+        # off the edges. Centring on "the subject", flattening the background or inverting it
+        # would erase most of what is in the image, so the whole frame is kept as it is.
+        field = (objs.get('largest_object_share_median', 1) < 0.5 and objs.get('edge_panel_share', 0) < 0.2
+                 and (s.get('touches_edge_share', 0) > 0.5 or s.get('fraction_median', 0) > 0.5))
+        field_decision = whole_frame(report, exclude, scale_by)
+        if field:
+            return {
+                'placement': 'fixed_canvas', 'canvas_px': int(report['source_size_px']['width_median']),
+                'center_on_subject': False, 'invert': False, 'flatten_background': False,
+                'colour': 'grey' if report['colourfulness_median'] < 0.02 else 'rgb',
+                'augmentation': 'dihedral8', 'rescale_to_um_per_px': 0.0, 'keep_objects': 'all',
+                'normalise_scale_by': scale_by, 'normalise_intensity': 'none', 'exclude': exclude,
+                'notes': ('Field of view (no single subject: the largest object is '
+                          f"{objs.get('largest_object_share_median', 0):.0%} of the content and "
+                          f"{s.get('touches_edge_share', 0):.0%} of images run off the edge): the whole frame is "
+                          f'kept, not centred, flattened or inverted; {len(exclude)} flagged images excluded.'),
+            }
+        decision = {
             'placement': 'fixed_canvas',
             'canvas_px': int(canvas or report['source_size_px']['width_median']),
             'center_on_subject': True,
@@ -409,6 +434,19 @@ class Images(Stage):
                       + ('; intensities stretched per image' if intensity == 'per_image' else '')
                       + ('; only the main object kept' if keep == 'largest' else '') + '.'),
         }
+        # Check the preparation against the images themselves: prepare a few as decided and as
+        # the whole frame, and compare how much image detail survives. Keeping only "the main
+        # object" or flattening the background can erase most of an image (a pot label kept
+        # instead of the plant, a tissue section flattened to white); then the whole frame wins.
+        kept = _detail_kept(ds, decision, field_decision)
+        if kept is not None and kept < 0.35:
+            return dict(field_decision, notes=(
+                f'Prepared as decided, only {kept:.0%} of the image content survived (the main-object '
+                'and centring steps erase most of the image), so the whole frame is kept, '
+                f'not centred, flattened or inverted; {len(exclude)} flagged images excluded.'))
+        if kept is not None:
+            decision['notes'] += f' Image content kept: {kept:.0%}.'
+        return decision
 
     def prompt(self, ds, report):
         return ('Choose how every image becomes a 512 x 512 training image. Look at the typical '
@@ -419,7 +457,7 @@ class Images(Stage):
                 '(imaging setup, exposure, date) and should be normalised, or biology that must stay.')
 
     def apply(self, ds, d):
-        index = pd.read_csv(ds.image_index_path)
+        index = pd.read_csv(ds.image_index_path, dtype={'line': str, 'genotype': str})
         excluded = {e['image_id']: e['reason'] for e in d['exclude']}
         keep = index[~index.image_id.isin(excluded)]
         out_dir = ds.scaled_dir(TARGET)
@@ -504,63 +542,136 @@ def _workers(index):
     return int(max(1, min(cores, (free_gb - 1.5) // per_worker, guarded)))
 
 
+def whole_frame(report, exclude=(), scale_by=''):
+    """Preparation that keeps the whole frame as it is: no centring, flattening, inversion or
+    main-object step (for fields of view, and when preparation erased referenced structures)."""
+    return {'placement': 'fixed_canvas', 'canvas_px': int(report['source_size_px']['width_median']),
+            'center_on_subject': False, 'invert': False, 'flatten_background': False,
+            'colour': 'grey' if report['colourfulness_median'] < 0.02 else 'rgb',
+            'augmentation': 'dihedral8', 'rescale_to_um_per_px': 0.0, 'keep_objects': 'all',
+            'normalise_scale_by': scale_by, 'normalise_intensity': 'none', 'exclude': list(exclude)}
+
+
+def _content_share(src, d):
+    """Share of an image's content (everything that differs from its background, legend and
+    label panels left out) that the decision keeps: inside the crop window, and not erased by
+    keeping only the main object. 1.0 = nothing lost."""
+    from ..imaging import objects
+    a = np.asarray(open_rgb(src), dtype=np.float32) / 255
+    small = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize(
+        (max(1, a.shape[1] // 8), max(1, a.shape[0] // 8))), dtype=np.float32) / 255
+    m_all = subject_mask(small)
+    if not m_all.any():
+        return None
+    lab, _, panels = objects(m_all)
+    content = m_all & ~np.isin(lab, panels)
+    if content.sum() < 20:
+        return None
+    largest = d.get('keep_objects') == 'largest'
+    m = largest_object(m_all) if largest else m_all
+    h, w = small.shape[:2]
+    window = np.ones_like(m_all)
+    if m.any() and d['center_on_subject']:
+        ys, xs = np.nonzero(m)
+        cy, cx = (ys.min() + ys.max() + 1) / 2, (xs.min() + xs.max() + 1) / 2
+        extent = max(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1)
+        side = max(extent, int(d['canvas_px']) / 8) if d['placement'] == 'fixed_canvas' else extent * 1.08
+        yy, xx = np.mgrid[:h, :w]
+        window = (np.abs(yy + 0.5 - cy) <= side / 2) & (np.abs(xx + 0.5 - cx) <= side / 2)
+    kept = (m if largest else m_all) & window & content
+    return float(kept.sum() / content.sum())
+
+
+def _detail_kept(ds, d, whole, n=8):
+    """Median over n images of the share of image content the decision keeps (see
+    _content_share). None when it cannot be measured."""
+    try:
+        index = pd.read_csv(ds.image_index_path, dtype={'line': str, 'genotype': str})
+    except Exception:  # noqa: BLE001
+        return None
+    shares = []
+    for r in index.sample(min(n, len(index)), random_state=0).itertuples():
+        try:
+            v = _content_share(r.source_path, d)
+        except Exception:  # noqa: BLE001
+            v = None
+        if v is not None:
+            shares.append(v)
+    return float(np.median(shares)) if shares else None
+
+
 def _prepare_one(job):
     src, dst, d, px_um, factor = job
     try:
-        im = open_rgb(src)
-        f = factor
-        if d['rescale_to_um_per_px'] and px_um:
-            f *= px_um / d['rescale_to_um_per_px']
-        if abs(f - 1) > 0.01:
-            im = im.resize((max(1, round(im.size[0] * f)), max(1, round(im.size[1] * f))), Image.LANCZOS)
-        a = np.asarray(im, dtype=np.float32) / 255
-        if d['invert']:
-            a = 1 - a
-        small = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize(
-            (max(1, a.shape[1] // 8), max(1, a.shape[0] // 8))), dtype=np.float32) / 255
-        m = subject_mask(small)
-        largest = d.get('keep_objects') == 'largest'
-        if largest and m.any():
-            m = largest_object(m)
-        bg = np.array([1.0, 1.0, 1.0]) if d['flatten_background'] else np.median(
-            np.concatenate([a[:4].reshape(-1, 3), a[-4:].reshape(-1, 3)]), axis=0)
-        full = None
-        if m.any() and (d['flatten_background'] or largest or d.get('normalise_intensity') == 'per_image'):
-            full = np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize(
-                (a.shape[1], a.shape[0]), Image.NEAREST)) > 0
-        if full is not None and d.get('normalise_intensity') == 'per_image' and full.sum() > 100:
-            # Stretch between the subject's own 1st and 99.7th percentiles; the background,
-            # outside that range, clips to one end.
-            lo, hi = np.percentile(a.mean(axis=2)[full], (1, 99.7))
-            a = np.clip((a - lo) / max(hi - lo, 1e-3), 0, 1)
-            if not d['flatten_background']:
-                bg = np.clip((bg - lo) / max(hi - lo, 1e-3), 0, 1)
-        if full is not None and (d['flatten_background'] or largest):
-            a = np.where(full[..., None], a, bg)
-        h, w = a.shape[:2]
-        if m.any() and d['center_on_subject']:
-            ys, xs = np.nonzero(m)
-            cy, cx = (ys.min() + ys.max() + 1) * 4, (xs.min() + xs.max() + 1) * 4
-            extent = max(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1) * 8
-        else:
-            cy, cx, extent = h // 2, w // 2, max(h, w)
-        if d['placement'] == 'fixed_canvas':
-            side = int(d['canvas_px'])
-            fits = extent <= side
-            if not fits:
-                side = int(extent * 1.05)       # never cut the subject; this image's scale differs
-        else:
-            side, fits = int(extent * 1.08), True
-        canvas = np.ones((side, side, 3), dtype=np.float32) * bg
-        y0, x0 = cy - side // 2, cx - side // 2
-        sy0, sx0 = max(0, y0), max(0, x0)
-        sy1, sx1 = min(h, y0 + side), min(w, x0 + side)
-        canvas[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = a[sy0:sy1, sx0:sx1]
-        out = Image.fromarray((np.clip(canvas, 0, 1) * 255).round().astype(np.uint8)).resize(
-            (TARGET, TARGET), Image.LANCZOS)
-        if d['colour'] == 'grey':
-            out = out.convert('L').convert('RGB')
+        out, fits, _ = render(src, d, px_um, factor)
         out.save(dst)
         return {'ok': True, 'fits': bool(fits)}
     except Exception as e:  # noqa: BLE001 - counted and listed in excluded.csv
         return {'ok': False, 'fits': False, 'error': f'{type(e).__name__}: {e}'[:200]}
+
+
+def render(src, d, px_um, factor, label=None, erase=True):
+    """The prepared 512 px image and whether its subject fit the canvas. Given a label image
+    the size of the source (a tissue or instance mask), also returns that label carried
+    through the same rescale, crop and resize, nearest neighbour, so it lines up exactly."""
+    im = open_rgb(src)
+    f = factor
+    if d['rescale_to_um_per_px'] and px_um:
+        f *= px_um / d['rescale_to_um_per_px']
+    if abs(f - 1) > 0.01:
+        im = im.resize((max(1, round(im.size[0] * f)), max(1, round(im.size[1] * f))), Image.LANCZOS)
+    if label is not None:
+        label = np.asarray(Image.fromarray(np.asarray(label).astype(np.int32)).resize(im.size, Image.NEAREST))
+    a = np.asarray(im, dtype=np.float32) / 255
+    if d['invert']:
+        a = 1 - a
+    small = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize(
+        (max(1, a.shape[1] // 8), max(1, a.shape[0] // 8))), dtype=np.float32) / 255
+    m = subject_mask(small)
+    largest = d.get('keep_objects') == 'largest'
+    if largest and m.any():
+        m = largest_object(m)
+    bg = np.array([1.0, 1.0, 1.0]) if d['flatten_background'] else np.median(
+        np.concatenate([a[:4].reshape(-1, 3), a[-4:].reshape(-1, 3)]), axis=0)
+    full = None
+    if m.any() and (d['flatten_background'] or largest or d.get('normalise_intensity') == 'per_image'):
+        full = np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize(
+            (a.shape[1], a.shape[0]), Image.NEAREST)) > 0
+    if full is not None and d.get('normalise_intensity') == 'per_image' and full.sum() > 100:
+        # Stretch between the subject's own 1st and 99.7th percentiles; the background,
+        # outside that range, clips to one end.
+        lo, hi = np.percentile(a.mean(axis=2)[full], (1, 99.7))
+        a = np.clip((a - lo) / max(hi - lo, 1e-3), 0, 1)
+        if not d['flatten_background']:
+            bg = np.clip((bg - lo) / max(hi - lo, 1e-3), 0, 1)
+    if erase and full is not None and (d['flatten_background'] or largest):
+        a = np.where(full[..., None], a, bg)
+    h, w = a.shape[:2]
+    if m.any() and d['center_on_subject']:
+        ys, xs = np.nonzero(m)
+        cy, cx = (ys.min() + ys.max() + 1) * 4, (xs.min() + xs.max() + 1) * 4
+        extent = max(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1) * 8
+    else:
+        cy, cx, extent = h // 2, w // 2, max(h, w)
+    if d['placement'] == 'fixed_canvas':
+        side = int(d['canvas_px'])
+        fits = extent <= side
+        if not fits:
+            side = int(extent * 1.05)       # never cut the subject; this image's scale differs
+    else:
+        side, fits = int(extent * 1.08), True
+    canvas = np.ones((side, side, 3), dtype=np.float32) * bg
+    y0, x0 = cy - side // 2, cx - side // 2
+    sy0, sx0 = max(0, y0), max(0, x0)
+    sy1, sx1 = min(h, y0 + side), min(w, x0 + side)
+    canvas[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = a[sy0:sy1, sx0:sx1]
+    out = Image.fromarray((np.clip(canvas, 0, 1) * 255).round().astype(np.uint8)).resize(
+        (TARGET, TARGET), Image.LANCZOS)
+    if d['colour'] == 'grey':
+        out = out.convert('L').convert('RGB')
+    lab_out = None
+    if label is not None:
+        lc = np.zeros((side, side), np.int32)
+        lc[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = label[sy0:sy1, sx0:sx1]
+        lab_out = np.asarray(Image.fromarray(lc).resize((TARGET, TARGET), Image.NEAREST))
+    return out, fits, lab_out

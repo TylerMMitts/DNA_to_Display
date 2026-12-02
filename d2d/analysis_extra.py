@@ -179,7 +179,7 @@ def covariate_baselines(ds, truth, pairs, target_lines, r_generated):
     markers = [i for i in range(len(cols)) if i not in set(cov)]
     z, _ = standardise(x)
     idx = {l: i for i, l in enumerate(lines)}
-    split = pd.read_csv(ds.split_path)
+    split = pd.read_csv(ds.split_path, dtype={'line': str, 'genotype': str})
     test = set(split.line[split.split_random == 'test'].astype(str))
     rows = []
     for measured, tc in pairs:

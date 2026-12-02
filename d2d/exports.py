@@ -38,9 +38,9 @@ def line_groups(ds, ckpt_path):
     lines, _, _ = load_genotypes(ds)
     ck = torch.load(ckpt_path, map_location='cpu', weights_only=False)
     val, test = set(map(str, ck.get('val_genotypes', []))), set(map(str, ck.get('test_genotypes', [])))
-    split = pd.read_csv(ds.split_path) if ds.split_path.exists() else pd.DataFrame(columns=['line', 'split_random'])
+    split = pd.read_csv(ds.split_path, dtype={'line': str, 'genotype': str}) if ds.split_path.exists() else pd.DataFrame(columns=['line', 'split_random'])
     test |= set(split.line[split.split_random == 'test'].astype(str))
-    imaged = set(pd.read_csv(ds.scaled_metadata_path()).genotype.astype(str)) if ds.scaled_metadata_path().exists() else set()
+    imaged = set(pd.read_csv(ds.scaled_metadata_path(), dtype={'line': str, 'genotype': str}).genotype.astype(str)) if ds.scaled_metadata_path().exists() else set()
     out = {}
     for l in map(str, lines):
         out[l] = ('test' if l in test else 'validation' if l in val else 'trained' if l in imaged else 'never imaged')

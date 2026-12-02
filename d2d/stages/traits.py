@@ -13,11 +13,17 @@
 # regions so the agent can see whether "inner region" is a stele or a shadow.
 # The decision picks the recipe, names the traits, and says what generated
 # images are scored against.
+#
+# The segmentation zoo (zoo.py) runs here too: SigLIP2 guesses the image type, and when
+# the dataset has references (mask-check annotations or its own masks) every applicable
+# model is scored on them per structure. The agent confirms the image type and keeps a
+# zoo model for a structure only where it beat the classical recipe.
 import numpy as np
 import pandas as pd
 
 from ..imaging import contact_sheet
 from ..measure import DEFAULT_RECIPE, measure_paths, overlay
+from ..zoo import IMAGE_TYPES, MODELS, available as zoo_available, choose as zoo_choose, fewshot_path
 from .base import NOTES, Stage, array, boolean, integer, number, obj, string
 
 TRIAL_RECIPE = {
@@ -52,12 +58,22 @@ class Traits(Stage):
     effort = 'medium'
 
     def analyze(self, ds):
-        meta = pd.read_csv(ds.scaled_metadata_path())
+        meta = pd.read_csv(ds.scaled_metadata_path(), dtype={'line': str, 'genotype': str})
         scaled = ds.scaled_dir()
         sample = meta.sample(min(SAMPLE, len(meta)), random_state=0)
         cfg = ds.config()
         um = _scaled_um_per_px(cfg)
         trial = dict(TRIAL_RECIPE, um_per_px=um)
+        # A subject in many pieces (a branched root system): measured as a whole, not by its
+        # largest fragment.
+        from ..measure import fragmentation
+        from ..imaging import open_rgb
+        frag = np.array([fragmentation(np.asarray(open_rgb(scaled / f, 512), dtype=np.float32) / 255,
+                                       trial['subject_tolerance']) for f in sample.scaled_filename[:24]], float)
+        largest_share = float(np.nanmedian(frag[:, 0])) if np.isfinite(frag[:, 0]).any() else np.nan
+        piece_width = float(np.nanmedian(frag[:, 1])) if np.isfinite(frag[:, 1]).any() else np.nan
+        if largest_share < 0.5 and piece_width < 3.5:      # many thin pieces: a root system
+            trial['subject_parts'] = 'all'
         m = measure_paths([scaled / f for f in sample.scaled_filename], trial)
         m.insert(0, 'line', sample.genotype.values)
         out = ds.stage_dir('traits')
@@ -101,10 +117,14 @@ class Traits(Stage):
                                  'sd': float(imported[c].std())} for c in imp_cols]
         domain = _domain_guess(ds)
         return {
+            'zoo': _zoo(ds, sample, scaled),
             'n_measured': int(len(m)), 'um_per_px': um, 'images_per_line': float(meta.groupby('genotype').size().mean()),
             'imported_traits': imported_summary, 'imported_level': ('image' if imported is not None and 'image_id' in imported
                                                                     else 'line' if imported is not None else 'none'),
             'candidates': candidates, 'domain_plugin_available': domain,
+            'subject_parts': trial.get('subject_parts', 'largest'),
+            'largest_part_share': None if np.isnan(largest_share) else round(largest_share, 3),
+            'piece_width_px': None if np.isnan(piece_width) else round(piece_width, 2),
             '_figures': {'overlays': sheet},
         }
 
@@ -119,6 +139,7 @@ class Traits(Stage):
                 'images_per_line': report['images_per_line'], 'imported_level': report['imported_level'],
                 'imported_traits': [t['trait'] for t in (report['imported_traits'] or [])],
                 'domain_plugin_available': report['domain_plugin_available'],
+                'zoo': report.get('zoo'),
                 'candidates': [{k: (round(c[k], 3) if isinstance(c.get(k), float) else c.get(k)) for k in keep if k in c}
                                for c in report['candidates']]}
 
@@ -132,6 +153,10 @@ class Traits(Stage):
         return obj({
             'recipe': obj({
                 'subject_tolerance': number(), 'shape': boolean(), 'intensity': boolean(),
+                'subject_parts': string('largest: one solid subject (its largest piece, holes filled). all: a '
+                                        'subject in many thin pieces, such as a branched root system: every '
+                                        'piece, plus depth, width, convex area and total length.',
+                                        enum=['largest', 'all']),
                 'inner': obj({'enabled': boolean(), 'polarity': string(enum=['dark', 'bright'])}),
                 'blobs': array(blob), 'plugin': string(enum=['none', 'maize_root_cross_section']),
             }),
@@ -140,6 +165,15 @@ class Traits(Stage):
                                  'unit': string(),
                                  'imported_match': string('Imported trait it corresponds to, "" if none.')}),
                             'The traits to report and score, most important first (at most 12).'),
+            'image_type': string('What the images show (the router guess in zoo.route, confirmed or corrected).',
+                                 enum=list(IMAGE_TYPES) + ['other']),
+            'zoo': array(obj({'structure': string('subject, inner, or a blob name'),
+                              'model': string(enum=[n for n in MODELS if n != 'generic']),
+                              'size_model': string('Model for mean object size when another near model sizes '
+                                                   'objects clearly better (zoo.scores size_r); "" for the same model.',
+                                                   enum=[''] + list(MODELS))}),
+                         'Structures to measure with a zoo model instead of the recipe: only where '
+                         'zoo.scores shows that model beating "generic". Empty without scores.'),
             'score_against': string('imported: compare generated line means with the imported traits '
                                     '(the truth); measured: with the same measurement on real images.',
                                     enum=['imported', 'measured']),
@@ -179,8 +213,16 @@ class Traits(Stage):
                    'imported_match': c.get('best_match', '') if abs(c.get('r_with_best_match') or 0) > 0.5 else ''}
                   for c in chosen]
         recipe = {k: TRIAL_RECIPE[k] for k in ('subject_tolerance', 'shape', 'intensity', 'inner', 'blobs')}
+        recipe['subject_parts'] = report.get('subject_parts', 'largest')
         recipe['plugin'] = report['domain_plugin_available']
+        z = report.get('zoo') or {}
+        if z.get('learned_blobs'):      # structures defined by the references, not the defaults
+            from ..zoo import with_learned
+            recipe = with_learned(recipe, z['learned_blobs'])
+        route = z.get('route') or []
         return {'recipe': recipe, 'traits': traits,
+                'image_type': route[0]['image_type'] if route else 'other',
+                'zoo': zoo_choose(z.get('scores') or {}),
                 'score_against': 'imported' if report['imported_traits'] else 'measured',
                 'needs_custom_segmenter': False,
                 'notes': f'Kept {len(traits)} measurements that vary between images and are not missing.'}
@@ -189,11 +231,26 @@ class Traits(Stage):
         return ('Choose what to measure on every image, real and generated. Look at the overlays: '
                 'keep measurements whose regions outline real structures, drop ones that trace '
                 'noise or background. Prefer traits that vary between lines and that track the '
-                'imported traits when there are any. Give each kept trait a readable label.')
+                'imported traits when there are any. Give each kept trait a readable label. '
+                'Confirm or correct the image type the router guessed (zoo.route); where zoo.scores '
+                'shows a model segmenting a structure better than "generic", list it in zoo.')
 
     def apply(self, ds, d):
-        meta = pd.read_csv(ds.scaled_metadata_path())
+        meta = pd.read_csv(ds.scaled_metadata_path(), dtype={'line': str, 'genotype': str})
         recipe = dict(d['recipe'], um_per_px=_scaled_um_per_px(ds.config()))
+        def usable(m):
+            return m == 'generic' or (m in MODELS and zoo_available(m))
+        picks = []
+        for z in d.get('zoo') or []:
+            if z.get('model') in MODELS and zoo_available(z['model']):
+                z = dict(z)
+                if z.get('size_model') and not usable(z['size_model']):
+                    z.pop('size_model')
+                picks.append(z)
+        if picks:
+            recipe['zoo'] = picks
+            if any('fewshot_dinov2' in (z['model'], z.get('size_model')) for z in picks):
+                recipe['fewshot_path'] = str(fewshot_path(ds))
         m = measure_paths([ds.scaled_dir() / f for f in meta.scaled_filename], recipe)
         m.insert(0, 'line', meta.genotype.values)
         out = ds.results_dir / 'traits'
@@ -201,7 +258,21 @@ class Traits(Stage):
         m.to_csv(out / 'real_image_traits.csv', index=False)
         cols = [t['measured_name'] for t in d['traits'] if t['measured_name'] in m]
         m.groupby('line')[cols].mean().to_csv(out / 'real_line_means.csv')
-        ds.update_config(traits={'recipe': recipe, 'traits': d['traits'], 'score_against': d['score_against']})
+        # What is actually measured: the final recipe's regions, with the chosen segmentation
+        # models (the trial overlays show the generic recipe only).
+        try:
+            stage = ds.stage_dir('traits')
+            sample = meta.sample(min(12, len(meta)), random_state=0)
+            ov = [overlay(ds.scaled_dir() / f, recipe, stage / f'final_{f}') for f in sample.scaled_filename]
+            picks = ', '.join(f"{p['structure']}: {p['model']}" + (f" (size: {p['size_model']})" if p.get('size_model') else '')
+                              for p in recipe.get('zoo') or []) or 'generic recipe only'
+            contact_sheet(ov, stage / 'final_segmentation.png', title=f'Final segmentation ({picks}): outline gold, inner blue, structures red')
+            for p in ov:
+                __import__('os').remove(p)
+        except Exception as e:  # noqa: BLE001 - a figure; never fail the stage for it
+            ds.log('traits', f'final segmentation overlay failed: {e}', level='warning')
+        ds.update_config(traits={'recipe': recipe, 'traits': d['traits'], 'score_against': d['score_against'],
+                                 'image_type': d.get('image_type', 'other')})
         return {'summary': f'{len(cols)} traits measured on {len(m)} images',
                 'traits': cols, 'images': len(m)}
 
@@ -222,6 +293,33 @@ def _domain_guess(ds):
     rep = ds.report('images') or {}
     s = rep.get('subject', {})
     seg = ROOT / 'models' / 'feature_segmentation' / 'feature_segmentation_best.pt'
-    if seg.exists() and s.get('circularity_median', 0) > 0.6 and s.get('elongation_median', 9) < 1.3:
+    # Root cross-sections are round but their outline is irregular (circularity ~0.5).
+    if seg.exists() and s.get('circularity_median', 0) > 0.45 and s.get('elongation_median', 9) < 1.3:
         return 'maize_root_cross_section'
     return 'none'
+
+
+def _zoo(ds, sample, scaled):
+    """Router guess and, when references exist, every applicable zoo model scored per
+    structure. Never fails the stage: a missing package or GPU is reported instead."""
+    from .. import zoo
+    out = {'installed': [n for n in zoo.MODELS if zoo.available(n)], 'route': None, 'scores': {}}
+    try:
+        out['route'] = [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()}
+                        for r in zoo.route([scaled / f for f in sample.scaled_filename[:12]])[:3]]
+    except Exception as e:  # noqa: BLE001
+        out['route_error'] = f'{type(e).__name__}: {e}'[:200]
+    image_type = out['route'][0]['image_type'] if out['route'] else 'other'
+    recipe = (ds.config().get('traits') or {}).get('recipe') or TRIAL_RECIPE
+    saved = zoo.saved_check(ds)
+    try:
+        scores = saved['scores'] if saved else zoo.evaluate(ds, image_type, recipe)
+        out['learned_blobs'] = saved.get('learned_blobs', []) if saved else zoo.learned_blobs(zoo.references(ds))
+        out['scores'] = {s: [{k: (round(v, 3) if isinstance(v, float) else v) for k, v in r.items()} for r in rows]
+                         for s, rows in scores.items()}
+    except Exception as e:  # noqa: BLE001 - no references yet, or a model failed to load
+        out['score_error'] = f'{type(e).__name__}: {e}'[:200]
+    if not out['scores']:
+        out['note'] = ('No references to score models on: annotate the mask-check sample (or give the '
+                       "dataset's masks) and re-run this stage to compare zoo models.")
+    return out

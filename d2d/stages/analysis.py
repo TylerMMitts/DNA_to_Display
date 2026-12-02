@@ -131,7 +131,7 @@ def extended(ds, role, ckpt, gen, gen_dir, truth, pairs, acc, out):
     gm = gen.groupby('line')[measured].mean()
     tm = pd.DataFrame({m: truth[tc] for m, tc in pairs if tc in truth and m in gm})
     match = X.line_matching(gm[list(tm.columns)], tm) if len(tm.columns) else {}
-    split = pd.read_csv(ds.split_path)
+    split = pd.read_csv(ds.split_path, dtype={'line': str, 'genotype': str})
     held = set(split.line[split.split_random == 'test'].astype(str))
     held |= {p.stem.rsplit('_seed', 1)[0] for p in (out / 'generated' / 'validation').glob('*_seed0.png')}
     mem = X.memorisation(ds, ckpt.name, sorted(gen_dir.glob('*_seed*.png')), target, held,
@@ -154,7 +154,7 @@ def genomic_baseline(ds, truth, cols, target_lines):
     """Ridge on all markers, fitted on training lines, predicting target lines."""
     from sklearn.linear_model import RidgeCV
     lines, _, x = load_genotypes(ds)
-    split = pd.read_csv(ds.split_path)
+    split = pd.read_csv(ds.split_path, dtype={'line': str, 'genotype': str})
     test = set(split.line[split.split_random == 'test'].astype(str))
     z, _ = standardise(x)
     idx = {l: i for i, l in enumerate(lines)}

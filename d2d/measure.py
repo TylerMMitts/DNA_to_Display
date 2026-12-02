@@ -16,6 +16,9 @@
 #               area share (vessels, cells, spots)
 #   plugin      a trained domain segmenter, e.g. 'maize_root_cross_section'
 #               (this repository's YOLOv8 root model)
+#   zoo         [{'structure', 'model'}]: structures measured by a model from the
+#               segmentation zoo (zoo.py) instead of the classical recipe, chosen by
+#               scoring the candidates against the dataset's references
 #
 # Sizes are converted to micrometres when the image's pixel size is known.
 from pathlib import Path
@@ -40,9 +43,24 @@ def _grey(a):
     return a @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
 
-def subject(a, tol):
-    """The subject: pixels darker than the white background, largest component, holes filled."""
-    m = a.min(axis=2) < 1 - tol
+def subject(a, tol, parts='largest'):
+    """The subject: pixels that differ from the background, largest component, holes
+    filled. The background is read from the image border: on a light one (X-rays, scans)
+    the subject is what is darker; on a dark one (fluorescence, laser ablation tomography)
+    what is brighter. parts='all': a subject in many thin pieces (a branched root system):
+    every piece but specks, unopened (opening erases one-pixel roots), holes kept."""
+    border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
+    bg = np.median(border, axis=0)
+    if bg.mean() < 0.5:
+        m = a.max(axis=2) > float(np.percentile(border.max(axis=1), 99)) + max(tol, 0.06)
+    else:
+        m = a.min(axis=2) < 1 - tol
+    if parts == 'all':
+        lab, n = ndimage.label(m)
+        if n == 0:
+            return m
+        sizes = ndimage.sum(m, lab, range(1, n + 1))
+        return np.isin(lab, np.flatnonzero(sizes >= SPECK_PX) + 1)
     m = ndimage.binary_opening(m, iterations=1)
     lab, n = ndimage.label(m)
     if n == 0:
@@ -50,6 +68,50 @@ def subject(a, tol):
     sizes = ndimage.sum(m, lab, range(1, n + 1))
     m = lab == (int(np.argmax(sizes)) + 1)
     return ndimage.binary_fill_holes(m)
+
+
+SPECK_PX = 10
+
+
+def fragmentation(a, tol):
+    """(share of the subject's pixels in its largest piece, mean piece width in pixels).
+    A branched root system is many thin pieces (largest share ~0.1, width ~2 px); nuclei
+    and rosettes on mesh are many pieces too but wide (6 px and up); one solid subject has
+    a largest share near 1."""
+    m = subject(a, tol, parts='all')
+    if m.sum() < 10:
+        return np.nan, np.nan
+    lab, n = ndimage.label(m)
+    share = float(ndimage.sum(m, lab, range(1, n + 1)).max() / m.sum())
+    try:
+        from skimage.morphology import skeletonize
+        width = float(m.sum() / max(skeletonize(m).sum(), 1))
+    except ImportError:
+        width = np.nan
+    return share, width
+
+
+def _network(m):
+    """Traits of a subject in many pieces, as root-system phenotyping reports them: extent
+    (depth, width), convex hull area, total length (skeleton) and how densely the roots fill
+    their hull."""
+    ys, xs = np.nonzero(m)
+    if len(ys) < 10:
+        return {}
+    out = {'depth_px': float(ys.max() - ys.min() + 1), 'width_px': float(xs.max() - xs.min() + 1)}
+    try:
+        from scipy.spatial import ConvexHull
+        hull = float(ConvexHull(np.column_stack([xs, ys])).volume)
+        out['convex_area_px'] = hull
+        out['network_density'] = float(len(ys) / max(hull, 1))
+    except Exception:  # noqa: BLE001 - degenerate shapes
+        pass
+    try:
+        from skimage.morphology import skeletonize
+        out['total_length_px'] = float(skeletonize(m).sum())
+    except ImportError:
+        pass
+    return out
 
 
 def _shape(m):
@@ -87,11 +149,14 @@ def _otsu(v):
 def measure_array(a, recipe=DEFAULT_RECIPE, return_masks=False):
     """Traits of one image (float RGB 0-1, light background)."""
     out, masks = {}, {}
-    m = subject(a, recipe.get('subject_tolerance', 0.06))
+    parts = recipe.get('subject_parts', 'largest')
+    m = subject(a, recipe.get('subject_tolerance', 0.06), parts)
     masks['subject'] = m
     g = _grey(a)
     if recipe.get('shape', True):
         out.update(_shape(m))
+        if parts == 'all':
+            out.update(_network(m))
     if m.sum() < 10:
         return (out, masks) if return_masks else out
     if recipe.get('intensity', True):
@@ -138,13 +203,21 @@ def measure_array(a, recipe=DEFAULT_RECIPE, return_masks=False):
             out[f"{b['name']}_count"] = 0.0
             out[f"{b['name']}_mean_area_px"] = 0.0
             out[f"{b['name']}_area_share"] = 0.0
-    um = recipe.get('um_per_px') or 0
-    if um:
-        for k in list(out):
-            if k.endswith('_px'):
-                val = out[k] * (um ** 2 if k.startswith(('area', 'inner_area')) or 'mean_area' in k else um)
-                out[k[:-3] + ('_um2' if k.startswith(('area', 'inner_area')) or 'mean_area' in k else '_um')] = val
+    if recipe.get('zoo'):
+        from . import zoo
+        masks, out = zoo.apply(recipe['zoo'], a, masks, out, fewshot=zoo.fewshot_cached(recipe.get('fewshot_path')),
+                               recipe=recipe)
+    _to_um(out, recipe.get('um_per_px') or 0)
     return (out, masks) if return_masks else out
+
+
+def _to_um(out, um):
+    if not um:
+        return
+    for k in list(out):
+        if k.endswith('_px'):
+            sq = k.startswith(('area', 'inner_area', 'convex_area')) or 'mean_area' in k
+            out[k[:-3] + ('_um2' if sq else '_um')] = out[k] * (um ** 2 if sq else um)
 
 
 _PLUGIN = {}
@@ -161,8 +234,34 @@ def _plugin_traits(a, name):
             from ultralytics import YOLO
             _PLUGIN['seg'] = YOLO(str(SEGMENTATION_MODEL))
             _PLUGIN['dev'] = pick_device()
-        traits, _ = segment(_PLUGIN['seg'], (a * 255).astype(np.uint8), 0.25, _PLUGIN['dev'], 4, 2)
-        return {f'root_{k}': float(v) for k, v in traits.items() if isinstance(v, (int, float))}
+        # The segmenter was trained on roots filling a 512 px frame; on a fixed canvas the root
+        # can be a fraction of that, and the stele and vessels are then missed. Crop a square
+        # around the root, scale it to 512, segment, and give sizes in the input's pixels.
+        m = subject(a, 0.06)
+        f = 1.0
+        if m.any():
+            ys, xs = np.nonzero(m)
+            cy, cx = (ys.min() + ys.max()) / 2, (xs.min() + xs.max()) / 2
+            half = max(ys.max() - ys.min(), xs.max() - xs.min()) / 2 * 1.08
+            y0, x0 = int(max(cy - half, 0)), int(max(cx - half, 0))
+            y1, x1 = int(min(cy + half, a.shape[0])), int(min(cx + half, a.shape[1]))
+            crop = Image.fromarray((a[y0:y1, x0:x1] * 255).astype(np.uint8))
+            f = max(crop.size) / 512
+            img = np.asarray(crop.resize((512, 512), Image.LANCZOS))
+        else:
+            img = (a * 255).astype(np.uint8)
+        traits, _ = segment(_PLUGIN['seg'], img, 0.25, _PLUGIN['dev'], 4, 2)
+        out = {}
+        for k, v in traits.items():
+            if not isinstance(v, (int, float)):
+                continue
+            v = float(v)
+            if k.endswith('area_px'):
+                v *= f * f
+            elif k.endswith(('diameter_px', '_px')):
+                v *= f
+            out[f'root_{k}'] = v
+        return out
     return {}
 
 
@@ -183,11 +282,21 @@ def measure_paths(paths, recipe=DEFAULT_RECIPE):
     # Worker processes sized from free memory, not one per core: each loads numpy, scipy
     # and an image; twelve at once ran a 16 GB laptop out of memory (resources.py).
     from . import resources
-    n = resources.workers(per_worker_gb=0.6) if len(paths) > 48 else 0
+    # Zoo models run on the GPU, loaded once: in this process, one image at a time.
+    n = resources.workers(per_worker_gb=0.6) if len(paths) > 48 and not recipe.get('zoo') else 0
     if n:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(max_workers=n) as ex:
             rows = list(ex.map(_measure_one, jobs, chunksize=8))
+    elif recipe.get('zoo'):
+        # 64 images at a time: models in their own environment run once per chunk, and the
+        # chunk's labels are dropped before the next one (zoo.release).
+        from . import zoo
+        rows = []
+        for k in range(0, len(jobs), 64):
+            zoo.prepare_batch(recipe['zoo'], [np.asarray(Image.open(p).convert('RGB')) for p in paths[k:k + 64]])
+            rows += [_measure_one(j) for j in jobs[k:k + 64]]
+            zoo.release()
     else:
         rows = [_measure_one(j) for j in jobs]
     if recipe.get('plugin', 'none') != 'none':

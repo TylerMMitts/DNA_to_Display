@@ -35,7 +35,7 @@ GOLD, BLUE = np.array([241, 184, 45]) / 255, np.array([47, 91, 211]) / 255
 
 
 def _training_lines(ds, ck):
-    split = pd.read_csv(ds.split_path)
+    split = pd.read_csv(ds.split_path, dtype={'line': str, 'genotype': str})
     split['line'] = split.line.astype(str)
     train = set(split.line[split.split_random == 'train'])
     return train - set(map(str, ck['val_genotypes'])) - set(map(str, ck.get('test_genotypes', [])))

@@ -125,9 +125,12 @@ def litevae_batch():
     if os.environ.get('D2D_LITEVAE_BATCH'):
         return
     import torch
-    if not torch.cuda.is_available():
+    try:
+        if not torch.cuda.is_available() or torch.cuda.device_count() < 1:
+            return
+        gb = torch.cuda.get_device_properties(0).total_memory / 2**30
+    except (AssertionError, RuntimeError):     # a GPU hidden by CUDA_VISIBLE_DEVICES: CPU
         return
-    gb = torch.cuda.get_device_properties(0).total_memory / 2**30
     batch = 8 if gb >= 30 else 4 if gb >= 16 else 2
     if batch != 8:
         os.environ['D2D_LITEVAE_BATCH'] = str(batch)
@@ -200,6 +203,27 @@ def prepare(ds, dry=None):
     sys.modules['widiv_paths'] = W
 
 
+def ids_as_text():
+    """Line IDs stay text in the trainer's tables. The trainers read the split and metadata with
+    pandas' defaults, so numeric IDs (Arabidopsis accessions 6932, mice 1, 4, 5) became integers
+    that never matched the genotype table's text row names, and the encoder was fitted on no lines.
+    In this process only, read_csv reads 'line' and 'genotype' columns as text unless told otherwise."""
+    import pandas as pd
+    if getattr(pd.read_csv, '_d2d_ids', False):
+        return
+    original = pd.read_csv
+
+    def read_csv(*args, **kwargs):
+        dt = kwargs.get('dtype')
+        if dt is None:
+            kwargs['dtype'] = {'line': str, 'genotype': str}
+        elif isinstance(dt, dict):
+            kwargs['dtype'] = {'line': str, 'genotype': str, **dt}
+        return original(*args, **kwargs)
+    read_csv._d2d_ids = True
+    pd.read_csv = read_csv
+
+
 def run(name, which, dry=None):
     # Before torch is imported: lets freed blocks be reused, avoiding fragmentation OOMs.
     os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
@@ -221,6 +245,7 @@ def run(name, which, dry=None):
     if q and not Path(q).is_absolute():
         os.environ['WIDIV_QTL_TABLE'] = str(ROOT / q)
     prepare(ds, dry)
+    ids_as_text()
     if which == 'litevae':
         litevae_batch()
     sys.argv = [str(path)]

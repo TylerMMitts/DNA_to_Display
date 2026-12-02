@@ -31,7 +31,7 @@ class QC(Stage):
         except (FileNotFoundError, pd.errors.EmptyDataError):
             inputs = []
         runs = []
-        meta = pd.read_csv(ds.scaled_metadata_path()) if ds.scaled_metadata_path().exists() else None
+        meta = pd.read_csv(ds.scaled_metadata_path(), dtype={'line': str, 'genotype': str}) if ds.scaled_metadata_path().exists() else None
         real = [ds.scaled_dir() / f for f in meta.scaled_filename.sample(min(60, len(meta)), random_state=1)] if meta is not None else []
         figures = {}
         for run in Q.find_runs(ds):
@@ -76,17 +76,35 @@ class QC(Stage):
         sev = {i['severity'] for i in issues}
         verdict = 'fail' if 'fail' in sev else 'warning' if 'warning' in sev else 'ok'
         diff = [r for r in report['runs'] if r['kind'] == 'diffusion' and r.get('best_epoch')]
-        best = min(diff, key=lambda r: r['best_val_loss']) if diff else None
+        # Runs of different encodings (genetics `compare`): the one whose genotype helps most on
+        # held-out lines wins; denoising loss alone favours whichever memorises best.
+        compared = len({_encoding_of(r['run']) for r in diff}) > 1
+        gains = [r for r in diff if r.get('gain_heldout') is not None]
+        if compared and gains:
+            best = max(gains, key=lambda r: r['gain_heldout'])
+        else:
+            best = min(diff, key=lambda r: r['best_val_loss']) if diff else None
         return {'verdict': verdict, 'issues': issues,
                 'recommended_checkpoint': f"{best['run']} epoch {best['best_epoch']}" if best else '',
                 'notes': (f'{len(issues)} issues across {len(report["runs"])} runs; '
-                          f'{report["excluded_inputs"]} input images excluded.')}
+                          f'{report["excluded_inputs"]} input images excluded.'
+                          + (f' Encodings compared; {_encoding_of(best["run"])} kept (held-out genotype gain '
+                             f'{best["gain_heldout"]:.4f}).' if compared and gains else ''))}
 
     def prompt(self, ds, report):
         return ('Review the training runs and their latest previews against real images. Say '
                 'whether each problem is real, what caused it, and the concrete fix (stop and '
                 'restart from an epoch, exclude images, choose another checkpoint).')
 
-    def apply(self, ds, d):
+    def apply(self, ds, d):  # noqa: D401
         ds.update_config(qc={'verdict': d['verdict'], 'recommended_checkpoint': d['recommended_checkpoint']})
         return {'summary': f"QC {d['verdict']}: {len(d['issues'])} issues", 'verdict': d['verdict']}
+
+
+def _encoding_of(run):
+    """The SNP encoding a diffusion run used, from its folder name (the trainer names runs
+    diffusion_<dataset>_<size>_<split>_<encoding settings>_vaev3)."""
+    for enc in ('hybrid', 'windows', 'qtlonly', 'qtl_only'):
+        if enc in run:
+            return enc
+    return 'pca'

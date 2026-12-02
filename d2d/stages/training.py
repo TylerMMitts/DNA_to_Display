@@ -61,8 +61,8 @@ class Training(Stage):
     effort = 'low'
 
     def analyze(self, ds):
-        meta = pd.read_csv(ds.scaled_metadata_path())
-        split = pd.read_csv(ds.split_path)
+        meta = pd.read_csv(ds.scaled_metadata_path(), dtype={'line': str, 'genotype': str})
+        split = pd.read_csv(ds.split_path, dtype={'line': str, 'genotype': str})
         train_lines = set(split.line[split.split_random == 'train'].astype(str))
         meta['genotype'] = meta.genotype.astype(str)
         train = meta[meta.genotype.isin(train_lines)]
@@ -150,17 +150,23 @@ class Training(Stage):
         # at the d2d workspace in memory), from the repository root.
         (out / 'train_litevae.sbatch').write_text(
             header(f'litevae_{ds.name}') + f'python -u -m d2d.launch_trainer {ds.name} litevae\n', newline='\n')
-        sizes = ' '.join(d['sizes'])
+        # One array task per size x encoding: the encodings genetics left to the held-out
+        # result (compare) train side by side, and QC keeps the best.
+        compare = (cfg.get('genetics') or {}).get('compare') or []
+        variants = [(s, c['env']) for s in d['sizes'] for c in compare] or [(s, {}) for s in d['sizes']]
+        cases = ''.join(f'  {i}) export DIFFUSION_SIZE={s}' + ''.join(f' {k}={v}' for k, v in e.items()) + ' ;;\n'
+                        for i, (s, e) in enumerate(variants))
         (out / 'train_diffusion.sbatch').write_text(
-            header(f'diffusion_{ds.name}', f'#SBATCH --array=0-{len(d["sizes"]) - 1}')
-            + f'SIZES=({sizes})\nexport DIFFUSION_SIZE=${{DIFFUSION_SIZE:-${{SIZES[${{SLURM_ARRAY_TASK_ID:-0}}]}}}}\n'
+            header(f'diffusion_{ds.name}', f'#SBATCH --array=0-{len(variants) - 1}')
+            + 'case "${SLURM_ARRAY_TASK_ID:-0}" in\n' + cases + 'esac\n'
             + f'python -u -m d2d.launch_trainer {ds.name} diffusion\n', newline='\n')
         ps = ['$env:' + f'{k} = "{v}"' for k, v in env.items()]
         (out / 'run_local.ps1').write_text(
             '# Local training: only where this machine is meant to train. Run from the repository root.\n'
             + '\n'.join(ps) + f'\nuv run python -u -m d2d.launch_trainer {ds.name} litevae\n'
-            + ''.join(f'$env:DIFFUSION_SIZE = "{s}"; uv run python -u -m d2d.launch_trainer {ds.name} diffusion\n'
-                      for s in d['sizes']), newline='\n')
+            + ''.join(f'$env:DIFFUSION_SIZE = "{s}"; ' + ''.join(f'$env:{k} = "{v}"; ' for k, v in e.items())
+                      + f'uv run python -u -m d2d.launch_trainer {ds.name} diffusion\n'
+                      for s, e in variants), newline='\n')
         ws = 'd2d/workspace'
         copy = [f'{ws}/dataset/{ds.name}/', f'{ws}/results/{ds.name}/scaled_512/',
                 f'{ws}/results/{ds.name}/scaled_512_metadata.csv', f'{ws}/results/{ds.name}/d2d/training/']
@@ -180,7 +186,9 @@ class Training(Stage):
                                    'env': env},
                          pipeline={'epochs': d['diffusion_epochs'], 'litevae_epochs': d['litevae_epochs'],
                                    'window_warmup': d['window_warmup'], 'window_ramp': d['window_ramp']})
-        return {'summary': f"scripts for {', '.join(d['sizes'])} written ({d['executor']})",
+        return {'summary': f"scripts for {', '.join(d['sizes'])} written ({d['executor']})"
+                           + (f", {len(variants)} diffusion runs comparing {', '.join(c['encoding'] for c in compare)}"
+                              if compare else ''),
                 'scripts': [str(p.relative_to(ds.root)) for p in out.iterdir()], 'env': env}
 
 

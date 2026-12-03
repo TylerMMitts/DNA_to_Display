@@ -652,6 +652,8 @@ class Intake(Stage):
 
     def apply(self, ds, d):
         src = host_path(ds.config()['source'])
+        global _AGENT_FILES
+        _AGENT_FILES = ds.stage_dir('intake') / AGENT_FILES
         base = src / d['image_subfolder'] if d['image_subfolder'] else src
         exts = {e.lower() if e.startswith('.') else '.' + e.lower() for e in d['image_extensions']}
         paths = sorted(p for p in base.rglob('*') if p.is_file() and p.suffix.lower() in exts
@@ -681,7 +683,7 @@ class Intake(Stage):
 
         # Image -> line.
         if d['line_id']['method'] == 'table':
-            t = _read_table(src / d['line_id']['table_path'])
+            t = _read_table(_at(src, d['line_id']['table_path']))
             fcols = d['line_id'].get('table_filename_columns') or [d['line_id']['table_filename_column']]
             name_to_line = {}
             for fc in fcols:
@@ -725,7 +727,7 @@ class Intake(Stage):
             t[['line'] + cols].to_csv(ds.traits_path, index=False)
             n_traits = len(cols)
         elif d['traits']['level'] != 'none' and d['traits']['path']:
-            t = _read_table(src / d['traits']['path'])
+            t = _read_table(_at(src, d['traits']['path']))
             cols = [c for c in d['traits']['columns'] if c in t.columns]
             out = t[[d['traits']['id_column']] + cols].copy()
             out[cols] = out[cols].apply(pd.to_numeric, errors='coerce')
@@ -734,6 +736,7 @@ class Intake(Stage):
                 by_stem = dict(zip(index.relpath.map(lambda r: Path(r).stem), index.image_id))
                 out.insert(0, 'image_id', key.map(by_stem))
                 out = out.dropna(subset=['image_id']).merge(index[['image_id', 'line']], on='image_id')
+                out = out.drop(columns=[d['traits']['id_column']])     # the file name, now image_id
             else:
                 out = out.rename(columns={d['traits']['id_column']: 'line'})
                 out['line'] = _id_str(out['line'])
@@ -747,7 +750,7 @@ class Intake(Stage):
         repeated = bool((sizes >= 2).mean() > 0.5)       # most lines share their genotype with others
         sp = d['split']
         if sp['method'] == 'table' and sp['table_path']:
-            t = _read_table(src / sp['table_path'])
+            t = _read_table(_at(src, sp['table_path']))
             test = set(t.loc[t[sp['split_column']].astype(str) == sp['test_value'],
                              sp['line_column']].astype(str))
         elif repeated:
@@ -870,7 +873,7 @@ def _covariates(src, specs, lines):
     a two-level category becomes one column, anything else one column per level."""
     raw = pd.DataFrame(index=pd.Index(lines, name='line'))
     for s in specs:
-        t = _read_table(src / s['table_path'])
+        t = _read_table(_at(src, s['table_path']))
         if s['column'] not in t or s['id_column'] not in t:
             continue
         v = t[[s['id_column'], s['column']]].dropna()
@@ -925,6 +928,22 @@ def _is_hapmap(p):
     return head[:1] == ['rs#'] and 'chrom' in head
 
 
+# Files the intake agent writes itself (a table joined from several years, a cleaned sample sheet)
+# live in the intake stage folder under agent_files/, and a decision names them as
+# 'agent_files/<name>'. Relative, so the decision works wherever the workspace is.
+AGENT_FILES = 'agent_files'
+_AGENT_FILES = None
+
+
+def _at(src, rel):
+    """A path named in the decision: in the agent's own files when it starts with agent_files/,
+    else in the source folder."""
+    r = str(rel).replace(chr(92), '/')
+    if r.startswith(AGENT_FILES + '/') and _AGENT_FILES is not None:
+        return _AGENT_FILES / r[len(AGENT_FILES) + 1:]
+    return src / rel
+
+
 def _hapmap_header(path):
     """The HapMap header row's columns and the number of '##' metadata lines above it (TASSEL
     writes one '##SAMPLE=<...>' line per sample there)."""
@@ -948,7 +967,7 @@ def _hapmap_samples(path):
 def _load_genotypes(src, g, ds=None):
     if g['format'] == 'adapter':
         return _load_with_adapter(src, g, ds)
-    path = src / g['path']
+    path = _at(src, g['path'])
     if not g['path'] or not path.exists():
         raise SystemExit(f'genotype file not found: {g["path"]!r}')
     if g['format'] == 'vcf':
@@ -995,7 +1014,7 @@ def _load_genotypes(src, g, ds=None):
         top = int(min(np.nanmax(x), MAX_PLOIDY)) if g['format'] == 'matrix_dosage' and np.isfinite(x).any() else 2
         x = np.where(np.isnan(x), -1, np.clip(np.round(x), 0, top)).astype(np.int8)
     if g['marker_map_path']:
-        m = _read_table(src / g['marker_map_path'])
+        m = _read_table(_at(src, g['marker_map_path']))
         m = m.rename(columns={g['marker_map_snp_column']: 'snp', g['chr_column']: 'chr', g['pos_column']: 'pos'})
         m['snp'] = m['snp'].astype(str)
         snp_map = pd.DataFrame({'snp': markers}).merge(m[['snp', 'chr', 'pos']], on='snp', how='left')

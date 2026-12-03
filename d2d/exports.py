@@ -157,7 +157,7 @@ def _run(ds, job, lines, n_seeds, spec):
             if ds.traits_path.exists():
                 t = pd.read_csv(ds.traits_path)
                 t['line'] = t['line'].astype(str)
-                cols = [c for c in t.columns if c not in ('line', 'image_id')]
+                cols = [c for c in t.columns if c not in ('line', 'image_id') and pd.api.types.is_numeric_dtype(t[c])]   # not an ID column carried along
                 meta = meta.join(t.groupby('line')[cols].mean().add_prefix('imported trait: '), on='line')
         if spec.get('measure', True):
             _set(ds, job, status='measuring', message='measuring traits on the generated images')

@@ -329,7 +329,7 @@ def _line_traits(ds):
     if ds.traits_path.exists():
         t = pd.read_csv(ds.traits_path)
         t['line'] = t['line'].astype(str)
-        cols = [c for c in t.columns if c not in ('line', 'image_id')]
+        cols = [c for c in t.columns if c not in ('line', 'image_id') and pd.api.types.is_numeric_dtype(t[c])]   # not an ID column carried along
         return t.groupby('line')[cols].mean() if cols else None
     measured = ds.results_dir / 'traits' / 'real_line_means.csv'
     if measured.exists():

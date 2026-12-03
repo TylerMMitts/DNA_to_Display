@@ -122,9 +122,22 @@ def should_stop(history, cfg):
         return ''
     planned = int(cfg.num_epochs)
     patience = max(100, int(0.15 * planned))
-    start = max(int(getattr(cfg, 'window_warmup_epochs', 0)) + int(getattr(cfg, 'window_ramp_epochs', 0)),
+    # The window warm-up (gates forced open, then a ramp) only exists for window encodings.
+    windows = getattr(cfg, 'snp_encoding', 'windows') in ('windows', 'hybrid')
+    warm = (int(getattr(cfg, 'window_warmup_epochs', 0)) + int(getattr(cfg, 'window_ramp_epochs', 0))) if windows else 0
+    start = max(warm,
                 int(0.2 * planned)) + patience
     epoch = int(h.epoch.iloc[-1])
+    # Overfitting, whatever the gains say: validation loss held VAL_RISE above its best for
+    # max(100, 5% of the plan) epochs. Checked from 10% of the plan, before the gain rules start.
+    from .qc_checks import VAL_RISE, smoothed_val
+    v = smoothed_val(h)
+    vpat = max(100, int(0.05 * planned))
+    if v is not None and epoch >= max(warm, int(0.1 * planned)) + vpat and len(v) > vpat:
+        vbest_i = int(v.idxmin())
+        if epoch - int(h.epoch[vbest_i]) >= vpat and v.iloc[-vpat:].min() > v[vbest_i] * (1 + VAL_RISE):
+            return (f'validation loss has stayed more than {VAL_RISE:.0%} above its best ({v[vbest_i]:.4f} at '
+                    f'epoch {int(h.epoch[vbest_i])}) for {vpat} epochs: overfitting; QC picks the best saved epoch')
     if epoch < start:
         return ''
     gh, gt, ratio = gains(h)

@@ -91,9 +91,7 @@ class QC(Stage):
                 'recommended_checkpoint': f"{best['run']} epoch {epoch}" if best else '',
                 'notes': (f'{len(issues)} issues across {len(report["runs"])} runs; '
                           f'{report["excluded_inputs"]} input images excluded.'
-                          + (f' Kept {best["run"]} epoch {epoch}: held-out genotype gain '
-                             f'{best["gain_heldout_selected"]:.4f}, the best among saved checkpoints that are not '
-                             f'memorising' + (' (encodings compared)' if compared else '') + '.' if gains else ''))}
+                          + (_kept_note(best, epoch, compared) if gains else ''))}
 
     def prompt(self, ds, report):
         return ('Review the training runs and their latest previews against real images. Say '
@@ -103,6 +101,17 @@ class QC(Stage):
     def apply(self, ds, d):  # noqa: D401
         ds.update_config(qc={'verdict': d['verdict'], 'recommended_checkpoint': d['recommended_checkpoint']})
         return {'summary': f"QC {d['verdict']}: {len(d['issues'])} issues", 'verdict': d['verdict']}
+
+
+def _kept_note(best, epoch, compared):
+    from ..qc_checks import MEMORISATION_RATIO
+    r = best.get('memorisation_ratio_selected')
+    why = ('the best among saved checkpoints that are not memorising' if r is not None and r <= MEMORISATION_RATIO
+           else f'no saved checkpoint stays under {MEMORISATION_RATIO}x memorisation, so this is the best one '
+                f'within 1% of the lowest validation loss (training lines gain {r:.1f}x as much)' if r is not None
+           else 'the best saved checkpoint')
+    return (f' Kept {best["run"]} epoch {epoch}: held-out genotype gain {best["gain_heldout_selected"]:.4f}, '
+            f'{why}' + (' (encodings compared)' if compared else '') + '.')
 
 
 def _encoding_of(run):

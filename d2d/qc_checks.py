@@ -128,17 +128,38 @@ def gains(h):
     return gh, gt, ratio
 
 
+# Validation loss within this share of its best still counts as the best (select_epoch); held
+# this far above its best (VAL_RISE) for a while, training is overfitting (should_stop).
+VAL_TOLERANCE = 0.01
+VAL_RISE = 0.05
+
+
+def smoothed_val(h):
+    """Validation loss averaged over SMOOTH epochs, or None when the history has none."""
+    if 'val_loss' not in h or h.val_loss.isna().all():
+        return None
+    return h.val_loss.astype(float).rolling(SMOOTH, min_periods=1).mean()
+
+
 def select_epoch(h):
     """The saved checkpoint whose genotype helps most on held-out lines while the model is not
     memorising (trained gain at most MEMORISATION_RATIO x held-out). Lowest validation loss alone
-    favours whichever epoch memorises best. Returns (epoch, held-out gain, ratio) or None."""
+    can favour an epoch that recalls training images. When no epoch is under the ratio, the
+    choice is among the epochs whose validation loss is within VAL_TOLERANCE of its best, never a
+    late epoch whose held-out images have got worse. Returns (epoch, held-out gain, ratio) or None."""
     if h.empty or not {'genotype_gain_heldout', 'genotype_gain_trained', 'epoch'} <= set(h.columns):
         return None
     gh, gt, ratio = gains(h)
     last = int(h.epoch.max())
     saved = (h.epoch % SAVE_EVERY == 0) | (h.epoch == last)
     ok = saved & (gh > 0) & (ratio <= MEMORISATION_RATIO)
-    pool = ok if ok.any() else saved & (gh > 0)
+    pool = ok
+    if not ok.any():
+        pool = saved & (gh > 0)
+        v = smoothed_val(h)
+        if v is not None:
+            near = pool & (v <= v[saved].min() * (1 + VAL_TOLERANCE))
+            pool = near if near.any() else pool
     if not pool.any():
         return None
     i = gh[pool].idxmax()

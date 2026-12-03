@@ -109,13 +109,24 @@ def memorisation(ds, ckpt_name, gen_paths, target_lines, test_lines, out_png, n_
         h = Q.load_history(run)
         cols = [c for c in ('epoch', 'genotype_gain_trained', 'genotype_gain_heldout', 'val_loss',
                             'val_loss_wrong_genotype', 'train_eval_loss') if c in h]
+        # The row of the checkpoint being evaluated (its epoch in the file name; a _best file is the
+        # lowest validation loss), not the last epoch trained, which can be far past it.
+        import re
+        m = re.search(r'_epoch_(\d+)', ckpt_name)
+        at = len(h) - 1
+        if len(h) and m and int(m.group(1)) in set(h.epoch.astype(int)):
+            at = int(np.flatnonzero(h.epoch.astype(int).to_numpy() == int(m.group(1)))[0])
+        elif len(h) and ckpt_name.rsplit('.', 1)[0].endswith('_best') and 'val_loss' in h:
+            at = int(np.nanargmin(h.val_loss.to_numpy(float)))
+        out['epoch_evaluated'] = int(h.epoch.iloc[at]) if len(h) else None
         if len(h) and 'genotype_gain_heldout' in h:
-            gt, gh = float(h.genotype_gain_trained.iloc[-1]), float(h.genotype_gain_heldout.iloc[-1])
+            g_h, g_t, _ = Q.gains(h)
+            gt, gh = float(g_t.iloc[at]), float(g_h.iloc[at])
             out['history'] = h[cols].replace({np.nan: None}).to_dict('list')
             out['gain_trained'], out['gain_heldout'] = gt, gh
             out['gain_ratio'] = gt / gh if gh > 0 else None
         if {'train_eval_loss', 'val_loss'} <= set(h.columns) and len(h):
-            out['val_over_train_loss'] = float(h.val_loss.iloc[-1] / h.train_eval_loss.iloc[-1])
+            out['val_over_train_loss'] = float(h.val_loss.iloc[at] / h.train_eval_loss.iloc[at])
     meta_p = ds.scaled_metadata_path()
     if meta_p.exists() and gen_paths:
         m = pd.read_csv(meta_p)

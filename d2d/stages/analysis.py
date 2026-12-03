@@ -24,6 +24,24 @@ from .genetics import load_genotypes, standardise
 N_SEEDS = 4
 
 
+def _measurable(generated, real):
+    """Whether a trait means the same thing on generated images as on real ones: it must vary
+    between generated images, and its mean must be within 2x of the real images' (same recipe).
+    A trait that fails (every root system filling the frame because a grainy background is
+    read as root, say) measures an artefact; its correlation is reported but not counted."""
+    g = pd.to_numeric(generated, errors='coerce').dropna()
+    if not len(g) or g.std() == 0:
+        return {'measurable': False, 'why_not': 'the same value on every generated image', 'mean_ratio': None}
+    if real is None or not pd.to_numeric(real, errors='coerce').notna().any():
+        return {'measurable': True, 'mean_ratio': None}
+    rm = float(pd.to_numeric(real, errors='coerce').mean())
+    ratio = float(g.mean() / rm) if rm else None
+    if ratio is not None and not 0.5 <= ratio <= 2:
+        return {'measurable': False, 'mean_ratio': round(ratio, 2),
+                'why_not': f'generated images measure {ratio:.1f}x the real images on average'}
+    return {'measurable': True, 'mean_ratio': round(ratio, 2) if ratio is not None else None}
+
+
 def truth_table(ds):
     cfg = ds.config()
     tr = cfg.get('traits') or {}
@@ -33,7 +51,7 @@ def truth_table(ds):
     if tr.get('score_against') == 'imported' and ds.traits_path.exists():
         imp = pd.read_csv(ds.traits_path)
         imp['line'] = imp['line'].astype(str)
-        cols = [c for c in imp.columns if c not in ('line', 'image_id')]
+        cols = [c for c in imp.columns if c not in ('line', 'image_id') and pd.api.types.is_numeric_dtype(imp[c])]   # not an ID column carried along
         imp = imp.groupby('line')[cols].mean()
         # A trait with an imported match is scored against it; one without is scored
         # against the same measurement on the real images, rather than dropped.
@@ -77,12 +95,14 @@ def evaluate(ds, role, n_seeds=N_SEEDS, checkpoint=None, progress=None):
                      'n_lines': len(both),
                      'r_generated': float(both.generated.corr(both.truth)) if len(both) > 2 else np.nan,
                      'r_genomic_prediction': r_b,
-                     'sd_ratio': float(both.generated.std() / both.truth.std()) if both.truth.std() else np.nan})
+                     'sd_ratio': float(both.generated.std() / both.truth.std()) if both.truth.std() else np.nan,
+                     **_measurable(gen[measured], real[measured] if measured in real else None)})
         for line, rr in both.iterrows():
             points.append({'trait': measured, 'line': line, 'truth': rr.truth, 'generated_mean': rr.generated,
                            'genomic_prediction': (b or {}).get(line, np.nan)})
     acc = pd.DataFrame(rows)
     acc.to_csv(out / f'trait_accuracy_{role}.csv', index=False)
+    ok = acc[acc.measurable] if len(acc) and 'measurable' in acc else acc
     pd.DataFrame(points).to_csv(out / f'scatter_points_{role}.csv', index=False)
     fig = _scatter(pd.DataFrame(points), acc, out / f'scatter_{role}.png') if points else None
     extra = extended(ds, role, ckpt, gen, gen_dir, truth, pairs, acc, out) if len(acc) else {}
@@ -100,8 +120,10 @@ def evaluate(ds, role, n_seeds=N_SEEDS, checkpoint=None, progress=None):
             extra['gene_maps_error'] = f'{type(e).__name__}: {e}'
     return {'checkpoint': ckpt.name, 'role': role, 'lines': int(gen.line.nunique()), 'images': int(len(gen)),
             'traits': acc.to_dict('records'),
-            'mean_r_generated': float(acc.r_generated.mean()) if len(acc) else None,
-            'mean_r_genomic_prediction': float(acc.r_genomic_prediction.mean()) if len(acc) else None,
+            # Headline means over the traits the generated images can be measured on (_measurable).
+            'mean_r_generated': float(ok.r_generated.mean()) if len(ok) else None,
+            'mean_r_genomic_prediction': float(ok.r_genomic_prediction.mean()) if len(ok) else None,
+            'unmeasurable_traits': [r['trait'] for r in rows if not r.get('measurable', True)],
             **extra,
             '_figures': figs}
 
@@ -228,13 +250,16 @@ class Analysis(Stage):
 
     def default_decision(self, ds, report):
         mg, mb = report.get('mean_r_generated'), report.get('mean_r_genomic_prediction')
-        head = (f"Mean r {mg:.2f} over {len(report['traits'])} traits on {report['lines']} validation lines "
+        head = (f"Mean r {mg:.2f} over {len(report['traits']) - len(report.get('unmeasurable_traits') or [])} measurable traits on {report['lines']} validation lines "
                 f"(genomic prediction {mb:.2f})." if mg is not None and mb is not None else 'No traits scored.')
         return {'headline': head, 'evaluate_test_lines': False,
                 'per_trait': [{'trait': t['trait'], 'comment': f"r {t['r_generated']:.2f} vs GP {t['r_genomic_prediction']:.2f}"
                                if t['r_generated'] is not None and t['r_genomic_prediction'] is not None else ''}
                               for t in report['traits']],
-                'caveats': ['Validation lines only; the test lines stay sealed until the final check.'],
+                'caveats': ['Validation lines only; the test lines stay sealed until the final check.']
+                + ([f"Not counted in the mean: {', '.join(report['unmeasurable_traits'])} (generated images "
+                    'measure differently from real ones, see why_not in the report).']
+                   if report.get('unmeasurable_traits') else []),
                 'notes': head}
 
     def prompt(self, ds, report):

@@ -362,6 +362,8 @@ class Intake(Stage):
                     id_sets[f"{tr['path']}::{idc}"] = set(df[idc].astype(str))
         for v in vcfs[:3]:
             id_sets[_rel(v, src) + '::samples'] = set(_vcf_samples(v))
+        for h in hapmaps[:3]:       # HapMap: the sample names follow the 11 fixed columns
+            id_sets[_rel(h, src) + '::samples'] = set(_hapmap_samples(h))
 
         mappings = []
         tokens = [SPLIT_RE.split(s) for s in stems]
@@ -603,7 +605,10 @@ class Intake(Stage):
         return {
             'image_extensions': exts,
             'image_subfolder': '',
-            'exclude_patterns': ['mask', 'thumb'],
+            # Never a pattern that names most images: a dataset can call its full-size photos
+            # '*.thumb.jpg' (the maize tassels), and excluding 'thumb' would drop every image.
+            'exclude_patterns': [x for x in ('mask', 'thumb')
+                                 if sum(x in e.lower() for e in report['image_examples']) < 0.5 * max(len(report['image_examples']), 1)],
             'line_id': line_id,
             'genotypes': g, 'traits': trait, 'split': split, 'covariates': covariates,
             'pixel_size': {'um_per_px': 0.0, 'table_column': ''},
@@ -880,6 +885,12 @@ def _vcf_samples(path):
             if line.startswith('#CHROM'):
                 return line.rstrip('\n').split('\t')[9:]
     return []
+
+
+def _hapmap_samples(path):
+    opener = gzip.open if str(path).endswith('.gz') else open
+    with opener(path, 'rt', errors='replace') as f:
+        return [s.strip() for s in f.readline().rstrip(chr(13) + chr(10)).split(chr(9))[11:]]
 
 
 def _load_genotypes(src, g, ds=None):

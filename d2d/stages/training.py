@@ -106,8 +106,11 @@ class Training(Stage):
         sizes = [best]
         if ppi[best] < target and best != 'large':
             sizes.append(order[order.index(best) + 1])
-        epochs = int(np.clip(round(DIFFUSION_IMAGES_SEEN / n / 10) * 10, 100, 2000))
-        vae = int(np.clip(round(LITEVAE_IMAGES_SEEN / (n / 0.9) / 10) * 10, 40, 400))
+        # Step-matched, no longer capped at 2,000 / 400: diffusion runs stop by themselves once
+        # they memorise (launch_trainer.should_stop) and QC picks the best saved epoch, so a long
+        # plan costs little. The upper bounds only keep a tiny dataset inside the 2-day walltime.
+        epochs = int(np.clip(round(DIFFUSION_IMAGES_SEEN / n / 10) * 10, 100, 6000))
+        vae = int(np.clip(round(LITEVAE_IMAGES_SEEN / (n / 0.9) / 10) * 10, 40, 1500))
         cfg = ds.config()
         executor = 'local' if cfg.get('training', {}).get('allow_local_training') else 'slurm'
         return {'sizes': sizes, 'litevae_epochs': vae, 'diffusion_epochs': epochs,

@@ -79,17 +79,21 @@ class QC(Stage):
         # Runs of different encodings (genetics `compare`): the one whose genotype helps most on
         # held-out lines wins; denoising loss alone favours whichever memorises best.
         compared = len({_encoding_of(r['run']) for r in diff}) > 1
-        gains = [r for r in diff if r.get('gain_heldout') is not None]
-        if compared and gains:
-            best = max(gains, key=lambda r: r['gain_heldout'])
+        # Each run's epoch: the saved checkpoint with the best held-out genotype gain while not
+        # memorising (qc_checks.select_epoch); runs without the gains fall back to lowest loss.
+        gains = [r for r in diff if r.get('gain_heldout_selected') is not None]
+        if gains:
+            best = max(gains, key=lambda r: r['gain_heldout_selected'])
         else:
             best = min(diff, key=lambda r: r['best_val_loss']) if diff else None
+        epoch = (best.get('selected_epoch') or best['best_epoch']) if best else None
         return {'verdict': verdict, 'issues': issues,
-                'recommended_checkpoint': f"{best['run']} epoch {best['best_epoch']}" if best else '',
+                'recommended_checkpoint': f"{best['run']} epoch {epoch}" if best else '',
                 'notes': (f'{len(issues)} issues across {len(report["runs"])} runs; '
                           f'{report["excluded_inputs"]} input images excluded.'
-                          + (f' Encodings compared; {_encoding_of(best["run"])} kept (held-out genotype gain '
-                             f'{best["gain_heldout"]:.4f}).' if compared and gains else ''))}
+                          + (f' Kept {best["run"]} epoch {epoch}: held-out genotype gain '
+                             f'{best["gain_heldout_selected"]:.4f}, the best among saved checkpoints that are not '
+                             f'memorising' + (' (encodings compared)' if compared else '') + '.' if gains else ''))}
 
     def prompt(self, ds, report):
         return ('Review the training runs and their latest previews against real images. Say '

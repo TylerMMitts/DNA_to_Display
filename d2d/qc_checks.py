@@ -115,13 +115,47 @@ def check_diffusion(h):
     return out
 
 
+SAVE_EVERY = 25            # train_widiv.py writes a checkpoint every 25 epochs (and at an early stop)
+MEMORISATION_RATIO = 1.5   # training-line genotype gain above 1.5x the held-out gain: memorising
+SMOOTH = 5                 # epochs averaged: the per-epoch gains are noisy
+
+
+def gains(h):
+    """Held-out and trained genotype gain, averaged over SMOOTH epochs, and their ratio."""
+    gh = h.genotype_gain_heldout.astype(float).rolling(SMOOTH, min_periods=1).mean()
+    gt = h.genotype_gain_trained.astype(float).rolling(SMOOTH, min_periods=1).mean()
+    ratio = (gt / gh).where(gh > 0)
+    return gh, gt, ratio
+
+
+def select_epoch(h):
+    """The saved checkpoint whose genotype helps most on held-out lines while the model is not
+    memorising (trained gain at most MEMORISATION_RATIO x held-out). Lowest validation loss alone
+    favours whichever epoch memorises best. Returns (epoch, held-out gain, ratio) or None."""
+    if h.empty or not {'genotype_gain_heldout', 'genotype_gain_trained', 'epoch'} <= set(h.columns):
+        return None
+    gh, gt, ratio = gains(h)
+    last = int(h.epoch.max())
+    saved = (h.epoch % SAVE_EVERY == 0) | (h.epoch == last)
+    ok = saved & (gh > 0) & (ratio <= MEMORISATION_RATIO)
+    pool = ok if ok.any() else saved & (gh > 0)
+    if not pool.any():
+        return None
+    i = gh[pool].idxmax()
+    return int(h.epoch[i]), float(gh[i]), (float(ratio[i]) if ratio[i] == ratio[i] else None)
+
+
 def summary(h, kind):
     if h.empty:
         return {}
     if kind == 'diffusion' and 'val_loss' in h:
         i = int(h.val_loss.idxmin())
-        return {'epochs': int(h.epoch.max()), 'best_epoch': int(h.epoch[i]), 'best_val_loss': float(h.val_loss[i]),
-                'gain_heldout': float(h.genotype_gain_heldout.iloc[-1]) if 'genotype_gain_heldout' in h else None}
+        out = {'epochs': int(h.epoch.max()), 'best_epoch': int(h.epoch[i]), 'best_val_loss': float(h.val_loss[i]),
+               'gain_heldout': float(h.genotype_gain_heldout.iloc[-1]) if 'genotype_gain_heldout' in h else None}
+        sel = select_epoch(h)
+        if sel:
+            out.update(selected_epoch=sel[0], gain_heldout_selected=sel[1], memorisation_ratio_selected=sel[2])
+        return out
     if kind == 'litevae' and 'val_loss' in h:
         i = int(h.val_loss.idxmin())
         return {'epochs': int(h.epoch.max()), 'best_epoch': int(h.epoch[i]), 'best_val_loss': float(h.val_loss[i])}

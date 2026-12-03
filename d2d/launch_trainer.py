@@ -50,6 +50,55 @@ PATCHES = {
 }
 
 
+# Adaptive stopping (every d2d diffusion run unless D2D_EARLY_STOP=0): at the end of each epoch,
+# after the history is written, _d2d_should_stop(history, cfg) decides; on a stop the epoch's
+# checkpoint is saved (if it is not a periodic one) and the loop ends, so the run summary is
+# still written.
+PATCHES['diffusion'].append((r"\n        os\.replace\(tmp_path, history_path\)\n",
+                             "\n        os.replace(tmp_path, history_path)\n"
+                             "        _stop = _d2d_should_stop(history, cfg)\n"
+                             "        if _stop:\n"
+                             "            print(f'd2d: stopping early after epoch {epoch + 1}: {_stop}', flush=True)\n"
+                             "            if (epoch + 1) % cfg.save_every != 0:\n"
+                             "                checkpoint(checkpoint_path(save_dir, epoch + 1, run_name), 'early stop')\n"
+                             "            break\n"))
+
+
+def should_stop(history, cfg):
+    """Stop once training stops helping new lines. The held-out genotype gain (how much a line's own
+    genotype lowers the denoising loss of images of lines never trained on) is what carries over;
+    a training-line gain far above it means the genotype is used to recall memorised images.
+
+    Never before max(window warm-up + ramp, 20% of the planned epochs) + patience, with patience
+    max(100, 15% of the planned epochs). Then stop when the 5-epoch held-out gain has not beaten
+    its best for `patience` epochs while the model memorises (trained gain > 1.5x held-out), or
+    for 2 x patience epochs whatever the reason. Returns the reason, or ''."""
+    if os.environ.get('D2D_EARLY_STOP', '1') == '0' or not history:
+        return ''
+    import pandas as pd
+    from .qc_checks import MEMORISATION_RATIO, gains
+    h = pd.DataFrame(history)
+    if not {'genotype_gain_heldout', 'genotype_gain_trained'} <= set(h.columns):
+        return ''
+    planned = int(cfg.num_epochs)
+    patience = max(100, int(0.15 * planned))
+    start = max(int(getattr(cfg, 'window_warmup_epochs', 0)) + int(getattr(cfg, 'window_ramp_epochs', 0)),
+                int(0.2 * planned)) + patience
+    epoch = int(h.epoch.iloc[-1])
+    if epoch < start:
+        return ''
+    gh, gt, ratio = gains(h)
+    best_i = int(gh.idxmax())
+    since = epoch - int(h.epoch[best_i])
+    r = ratio.iloc[-1]
+    if since >= patience and r == r and r > MEMORISATION_RATIO:
+        return (f'held-out genotype gain has not improved for {since} epochs (best {gh[best_i]:.4f} at epoch '
+                f'{int(h.epoch[best_i])}) and training lines gain {r:.1f}x as much: memorising')
+    if since >= 2 * patience:
+        return f'held-out genotype gain has not improved for {since} epochs (best at epoch {int(h.epoch[best_i])})'
+    return ''
+
+
 # Further patches for --dry-run only: 0 workers, and the training loop replaced by
 # _d2d_dry(locals()), which the launcher puts in the trainer's globals.
 _LOOP = {'litevae': 'for epoch in range(start_epoch, cfg.num_epochs + 1):',
@@ -252,7 +301,7 @@ def run(name, which, dry=None):
     print(f"d2d: {'DRY RUN of' if dry is not None else 'training'} {which} for {name} in {ROOT} "
           f"(trainer {path.relative_to(PROJECT_ROOT)}, unmodified on disk)", flush=True)
     code = compile(source, str(path), 'exec')
-    g = {'__name__': '__main__', '__file__': str(path)}
+    g = {'__name__': '__main__', '__file__': str(path), '_d2d_should_stop': should_stop}
     if dry is not None:
         g['_d2d_dry'] = DRY_HOOKS[which]
     exec(code, g)

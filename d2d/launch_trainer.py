@@ -400,11 +400,24 @@ def planned_runs(ds):
 
 def run_finished(ds, size, extra):
     """A planned run is finished when its results folder has run_summary.json (the trainer
-    writes it only at the end, early stop included)."""
-    base = (ds.config().get('training') or {}).get('env') or {}
-    enc = str(extra.get('WIDIV_SNP_ENCODING') or base.get('WIDIV_SNP_ENCODING') or 'pca').replace('qtl_only', 'qtlonly')
-    return any((p / 'run_summary.json').exists() and encoding_of(p.name) == enc
-               for p in (ROOT / 'results' / 'training').glob(f'diffusion_{ds.name}_{size}_*'))
+    writes it only at the end, early stop included), or when it was cut short (a walltime, say)
+    after the stop rule would already have ended it: training it again would not help."""
+    env = {**((ds.config().get('training') or {}).get('env') or {}), **extra}
+    enc = str(env.get('WIDIV_SNP_ENCODING') or 'pca').replace('qtl_only', 'qtlonly')
+    for p in (ROOT / 'results' / 'training').glob(f'diffusion_{ds.name}_{size}_*'):
+        if encoding_of(p.name) != enc:
+            continue
+        if (p / 'run_summary.json').exists():
+            return True
+        if (p / 'training_history.csv').exists():
+            import pandas as pd
+            h = pd.read_csv(p / 'training_history.csv')
+            cfg = types.SimpleNamespace(num_epochs=int(env.get('WIDIV_NUM_EPOCHS') or 0) or 1, snp_encoding=enc,
+                                        window_warmup_epochs=int(env.get('WIDIV_WINDOW_WARMUP') or 0),
+                                        window_ramp_epochs=int(env.get('WIDIV_WINDOW_RAMP') or 0))
+            if len(h) and (int(h.epoch.iloc[-1]) >= cfg.num_epochs or should_stop(h.to_dict('records'), cfg)):
+                return True
+    return False
 
 
 def litevae_finished(ds):

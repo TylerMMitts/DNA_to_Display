@@ -99,3 +99,35 @@ What it exposed, all fixed:
 | traits | router had no root-system type (guessed X-ray) | `whole root system` type; 11/11 datasets routed correctly |
 | traits | measurement kept the largest fragment of the root system | `subject_parts: all` for many thin pieces (switched on automatically when the largest piece holds < 50% of the subject and pieces are < 3.5 px wide), with depth, width, convex area, total length and density |
 | training | the trainer read numeric line IDs as integers and fitted the encoder on no lines | the launcher keeps `line` and `genotype` columns as text in the trainer's process (project code unchanged) |
+
+### R data and HDF5, read by fresh agents (2026-12-02)
+
+These went through the real path: a fresh Opus intake agent (no context but its instructions and the
+task) read the raw files, wrote an adapter with spot checks, and d2d verified it.
+
+| Dataset | Format | Lines x markers | Spot checks | Notes |
+|---|---|---|---|---|
+| BGLR wheat (CIMMYT) | `.RData`, DArT 0/1 with no row names | 599 x 1,279 | 7/7 | the agent took line IDs from the phenotype matrix's row order and confirmed it (marker relatedness vs pedigree r 0.25, shuffled 0.00) |
+| BGLR heterogeneous-stock mice | `.RData`, 0/1/2 | 1,814 x 10,346 | 7/7 | strong LD, so the genetics agent chose LD-block windows |
+| Cats (adegenet `nancycats`) | `.rda` genind, 9 microsatellites | 237 x 108 alleles | 10/10 | allele counts per locus, missing loci -1 |
+| Cattle breeds (adegenet `microbov`) | `.rda` genind, 30 microsatellites | 704 x 373 alleles | 7/7 | |
+| Influenza H3N2 (adegenet) | `.rda` genind, haploid, 125 sites | 1,903 x 292 one-hot | 7/7 | nucleotide per site as a category |
+| GLO-Roots + 1001 Genomes HDF5 | imputed SNP matrix, 10.7M SNPs x 1,135 accessions | 85 x 100,000 | 7/7 | the agent checked relatedness against the shipped kinship file (r 0.92) |
+
+Few markers (microsatellites, the 125 flu sites) lead the rules to `qtl_only`: the allele columns are read
+directly, with no compression.
+
+**VCF adapter against the HDF5 matrix.** At the 82,334 SNPs both GLO-Roots sources share, they agree on
+92.7% of calls. Every disagreement is a site the VCF adapter read as reference because it was missing from
+an accession's file, where the imputed matrix says alternative: 9.7% of those calls. Alternative calls agree
+100%, and relatedness from the two sources agrees at r 0.976. The HDF5 source is the more accurate one.
+
+**Gaps found:**
+- Traits and covariates stored inside an R file (wheat yields, mouse phenotypes, flu isolation years) are not
+  read: intake takes traits only from CSV/TSV/parquet tables. Exporting them to a table works today.
+- Six agents run in parallel shared one scratch folder and overwrote each other's draft adapters; one decision
+  embedded the wrong adapter. d2d refused it when it ran (the file it read did not exist). `/d2d` runs tasks one
+  at a time, which avoids this.
+- The decision cache replayed that failed decision, even with `--force-agent`. Fixed: a forced run always asks
+  again, a re-asked question ignores the cache until its answer is in, and a decision that fails to apply is
+  removed from the cache.

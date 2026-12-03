@@ -9,6 +9,10 @@ The d2d pipeline (this folder) runs every analysis itself and asks an agent only
 decisions. With the `claude-code` backend it writes each question to a task file and
 waits. This skill answers those questions with this session's Claude subscription.
 
+Commands below start with `uv`. If `uv` is not on the PATH (Windows installs it in
+`~/.local/bin`), use `"$USERPROFILE/.local/bin/uv.exe"` in its place, and pass that to the
+agents too.
+
 Keep token use low: read only the fields named below, never whole reports or images
 that are not listed, and fetch extra detail with the small query commands.
 
@@ -35,7 +39,17 @@ that are not listed, and fetch extra detail with the small query commands.
    > `uv run python run.py task-done <dataset> <stage>` and fix the file if it reports
    > schema errors. Finish with your `notes`.
 
-3. After each agent returns, tell the user in one or two lines what it decided. The
+3. After each agent returns, record its token use: the Agent tool reports the run's total
+   tokens (`subagent_tokens`), and the model is the `model:` line of the agent's file in
+   `.claude/agents/`:
+
+   ```
+   uv run python run.py log-usage <dataset> <stage> --tokens <total> --model <model>
+   ```
+
+   `uv run python run.py usage <dataset>` then shows Claude Code runs beside API calls.
+
+4. Tell the user in one or two lines what the agent decided. The
    autopilot applies the decision and carries on by itself; nothing needs approving.
    (A dataset run without the autopilot, from the command line, still waits for
    `uv run python run.py approve <dataset> <stage>`.)

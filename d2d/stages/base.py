@@ -179,8 +179,9 @@ def decide(ds, name, backend=None, auto_approve=False, force_agent=False):
               + json.dumps(default, separators=(',', ':')))
     ds.set_stage(name, status='deciding', message='waiting for the agent')
     try:
-        decision, source = llm.decide(ds, name, prompt, stage.attachments(ds, report), schema,
-                                      default, backend, effort=stage.effort)
+        images = stage.attachments(ds, report)
+        decision, source = llm.decide(ds, name, prompt, images, schema, default, backend,
+                                      effort=stage.effort, use_cache=not force_agent, fresh=force_agent)
     except llm.Pending as p:
         return ds.set_stage(name, status='deciding', message=str(p))
     except SystemExit as e:
@@ -191,7 +192,11 @@ def decide(ds, name, backend=None, auto_approve=False, force_agent=False):
         decision, source = dict(default, notes=default.get('notes', '') +
                                 ' (The agent answer failed validation; this is the rule-based one.)'), 'rules'
     write_json(ds.stage_dir(name) / 'decision.json', decision)
-    ds.set_stage(name, status='review', message=f'decision from {source}', decision_source=source)
+    # The cache entry this decision came from or went into, so a decision that later fails to
+    # apply can be dropped from the cache instead of being replayed on the next attempt.
+    key = llm.cache_key(name, prompt, schema, images, stage.effort) if source != 'rules' else None
+    ds.set_stage(name, status='review', message=f'decision from {source}', decision_source=source,
+                 decision_cache_key=key)
     if auto_approve:
         return approve(ds, name)
     return ds.state()[name]
@@ -223,11 +228,21 @@ def approve(ds, name, decision=None):
         write_json(ds.stage_dir(name) / 'result.json', result)
         ds.log(name, f'apply took {time.time() - t0:.0f} s')
     except SystemExit as e:
+        _forget_cached(ds, name)
         return ds.set_stage(name, status='failed', message=str(e))
     except Exception as e:  # noqa: BLE001
         ds.log(name, traceback.format_exc(), level='error')
+        _forget_cached(ds, name)
         return ds.set_stage(name, status='failed', message=f'{type(e).__name__}: {e}')
     return ds.set_stage(name, status='done', message=result.get('summary', 'done'))
+
+
+def _forget_cached(ds, name):
+    """A decision that failed when applied must not be replayed from the cache."""
+    key = (ds.state().get(name) or {}).get('decision_cache_key')
+    if key and (llm.CACHE_DIR / f'{key}.json').exists():
+        (llm.CACHE_DIR / f'{key}.json').unlink()
+        ds.log(name, 'the cached decision failed when applied and was removed from the cache')
 
 
 def _trim(report, max_list=40, max_str=2000):

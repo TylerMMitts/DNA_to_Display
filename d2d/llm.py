@@ -73,7 +73,7 @@ def cache_key(stage, prompt, schema, images, effort):
     return h.hexdigest()[:24]
 
 
-def decide(ds, stage, prompt, images, schema, default, backend=None, effort='medium', use_cache=True):
+def decide(ds, stage, prompt, images, schema, default, backend=None, effort='medium', use_cache=True, fresh=False):
     """Ask for the stage's decision. Returns (decision, source).
 
     source says where the decision came from: 'rules', 'cache', 'api:<model>' or
@@ -84,13 +84,17 @@ def decide(ds, stage, prompt, images, schema, default, backend=None, effort='med
     if backend == 'rules':
         return default, 'rules'
     key = cache_key(stage, prompt, schema, images, effort)
-    cached = read_json(CACHE_DIR / f'{key}.json') if use_cache else None
+    # A question re-asked with --force-agent stays fresh until its answer is in: the cache must
+    # not replay the old answer when the new one is picked up.
+    task = read_json(task_path(ds, stage)) if backend == 'claude-code' else None
+    reasked = bool(task and task.get('fresh') and task.get('prompt') == prompt)
+    cached = read_json(CACHE_DIR / f'{key}.json') if use_cache and not fresh and not reasked else None
     if cached is not None:
         return cached, 'cache'
     if backend == 'api':
         decision, source = _decide_api(ds, stage, prompt, images, schema, default, effort)
     else:
-        decision, source = _decide_claude_code(ds, stage, prompt, images, schema, default)
+        decision, source = _decide_claude_code(ds, stage, prompt, images, schema, default, fresh=fresh)
     if source != 'rules':
         write_json(CACHE_DIR / f'{key}.json', decision)
     return decision, source
@@ -204,12 +208,14 @@ def task_path(ds, stage):
     return ds.stage_dir(stage) / 'task.json'
 
 
-def _decide_claude_code(ds, stage, prompt, images, schema, default):
+def _decide_claude_code(ds, stage, prompt, images, schema, default, fresh=False):
     decision_file = ds.stage_dir(stage) / 'decision.json'
     task = read_json(task_path(ds, stage))
     # An answer counts only for the question it answered: after a redo the analysis, and
     # with it the prompt, changes, and the stage has to be asked again.
-    if task and task.get('status') == 'done' and decision_file.exists() and task.get('prompt') == prompt:
+    # fresh (--force-agent): always ask again. The answer is picked up later by the normal path
+    # (task-done -> resume), which is never fresh.
+    if not fresh and task and task.get('status') == 'done' and decision_file.exists()             and task.get('prompt') == prompt:
         return read_json(decision_file), 'claude-code'
     write_json(task_path(ds, stage), {
         'dataset': ds.name,
@@ -225,6 +231,7 @@ def _decide_claude_code(ds, stage, prompt, images, schema, default):
         'schema': schema,
         'default_decision': default,
         'prompt': prompt,
+        'fresh': bool(fresh),
     })
     raise Pending(f'Waiting for Claude Code: open Claude Code in {APP_DIR} and run /d2d')
 

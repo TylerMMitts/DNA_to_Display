@@ -112,7 +112,13 @@ def cmd_usage(a):
     path = ds.state_dir / 'usage.jsonl'
     rows = [json.loads(l) for l in open(path, encoding='utf-8')] if path.exists() else []
     tot = {}
+    agents = {}
     for r in rows:
+        if r.get('source') == 'claude-code':      # one Claude Code agent run: its total tokens
+            t = agents.setdefault((r['stage'], r.get('model', '?')), {'runs': 0, 'tokens': 0})
+            t['runs'] += 1
+            t['tokens'] += r.get('total_tokens', 0)
+            continue
         t = tot.setdefault(r['stage'], {'calls': 0, 'input': 0, 'output': 0, 'cache_read': 0})
         t['calls'] += 1
         t['input'] += r.get('input_tokens', 0)
@@ -120,8 +126,19 @@ def cmd_usage(a):
         t['cache_read'] += r.get('cache_read_input_tokens', 0)
     for s, t in tot.items():
         print(f"{s:9s} calls {t['calls']:3d}  input {t['input']:8d}  cached {t['cache_read']:8d}  output {t['output']:7d}")
-    if not tot:
-        print('no Claude API calls recorded (rules, cache and Claude Code decisions cost no API tokens)')
+    for (s, model), t in agents.items():
+        print(f"{s:9s} Claude Code agent runs {t['runs']:3d}  tokens {t['tokens']:8d}  ({model})")
+    if not tot and not agents:
+        print('no token use recorded (rules and cached decisions cost no tokens)')
+
+
+def cmd_log_usage(a):
+    """Record a Claude Code agent run's token use (the /d2d skill calls this after each agent
+    returns, with the total the Agent tool reports), next to the API backend's calls."""
+    ds = Dataset(a.name)
+    llm.log_usage(ds, a.stage, 'claude-code', {'total_tokens': int(a.tokens), 'model': a.model,
+                                               'agent': f'd2d-{a.stage}'})
+    print(f'logged {int(a.tokens)} tokens for {a.stage} ({a.model})')
 
 
 def cmd_dashboard(a):
@@ -164,6 +181,8 @@ def main(argv=None):
     s.add_argument('arg', nargs='?'); s.add_argument('n', nargs='?')
     s.set_defaults(fn=cmd_query)
     s = sub.add_parser('usage'); s.add_argument('name'); s.set_defaults(fn=cmd_usage)
+    s = sub.add_parser('log-usage'); s.add_argument('name'); s.add_argument('stage', choices=STAGES)
+    s.add_argument('--tokens', required=True); s.add_argument('--model', default='?'); s.set_defaults(fn=cmd_log_usage)
     s = sub.add_parser('dashboard'); s.add_argument('--port', type=int, default=8765)
     s.add_argument('--host', default='127.0.0.1'); s.set_defaults(fn=cmd_dashboard)
     s = sub.add_parser('demo'); s.add_argument('--name', default='demo'); s.set_defaults(fn=cmd_demo)

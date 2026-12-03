@@ -64,6 +64,39 @@ PATCHES['diffusion'].append((r"\n        os\.replace\(tmp_path, history_path\)\n
                              "            break\n"))
 
 
+# The LiteVAE stops the same way once its validation loss plateaus: _d2d_litevae_stop(history, cfg)
+# after each epoch's history is written. Its _best.pt (rewritten on every improvement) is what the
+# diffusion trainer loads, so stopping loses nothing.
+PATCHES['litevae'].append((r"\n        with open\(results_dir / 'training_history\.json', 'w'\) as f:\n"
+                           r"            json\.dump\(history, f, indent=2, default=float\)\n",
+                           "\n        with open(results_dir / 'training_history.json', 'w') as f:\n"
+                           "            json.dump(history, f, indent=2, default=float)\n"
+                           "        _stop = _d2d_litevae_stop(history, cfg)\n"
+                           "        if _stop:\n"
+                           "            print(f'd2d: stopping early after epoch {epoch}: {_stop}', flush=True)\n"
+                           "            break\n"))
+
+
+def litevae_should_stop(history, cfg):
+    """Stop the LiteVAE once validation loss has not improved by more than 1% of its best for
+    `patience` epochs (max(50, 10% of the planned epochs)), never before 20% of the plan. Its
+    best checkpoint is already saved, so nothing is lost. Returns the reason, or ''."""
+    if os.environ.get('D2D_EARLY_STOP', '1') == '0' or not history:
+        return ''
+    planned = int(cfg.num_epochs)
+    patience = max(50, int(0.1 * planned))
+    v = [float(r['val_loss']) for r in history if r.get('val_loss') is not None]
+    epoch = int(history[-1]['epoch'])
+    if epoch < max(int(0.2 * planned), patience) or len(v) <= patience:
+        return ''
+    best_before = min(v[:-patience])
+    recent = min(v[-patience:])
+    if recent > best_before * 0.99:
+        return (f'validation loss improved less than 1% in the last {patience} epochs '
+                f'(best {min(v):.4f}); the best checkpoint is kept')
+    return ''
+
+
 def should_stop(history, cfg):
     """Stop once training stops helping new lines. The held-out genotype gain (how much a line's own
     genotype lowers the denoising loss of images of lines never trained on) is what carries over;
@@ -301,7 +334,8 @@ def run(name, which, dry=None):
     print(f"d2d: {'DRY RUN of' if dry is not None else 'training'} {which} for {name} in {ROOT} "
           f"(trainer {path.relative_to(PROJECT_ROOT)}, unmodified on disk)", flush=True)
     code = compile(source, str(path), 'exec')
-    g = {'__name__': '__main__', '__file__': str(path), '_d2d_should_stop': should_stop}
+    g = {'__name__': '__main__', '__file__': str(path), '_d2d_should_stop': should_stop,
+         '_d2d_litevae_stop': litevae_should_stop}
     if dry is not None:
         g['_d2d_dry'] = DRY_HOOKS[which]
     exec(code, g)

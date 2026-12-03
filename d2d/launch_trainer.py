@@ -78,22 +78,29 @@ PATCHES['litevae'].append((r"\n        with open\(results_dir / 'training_histor
 
 
 def litevae_should_stop(history, cfg):
-    """Stop the LiteVAE once validation loss has not improved by more than 1% of its best for
-    `patience` epochs (max(50, 10% of the planned epochs)), never before 20% of the plan. Its
-    best checkpoint is already saved, so nothing is lost. Returns the reason, or ''."""
+    """Stop the LiteVAE once it stops improving on images it has not trained on. Its _best.pt (the
+    lowest validation loss) is already saved and is what diffusion loads, so nothing is lost.
+      overfitting: validation loss more than 5% above its best for 20 epochs in a row (training loss
+                   still falling: it is memorising the training images; GLO-Roots: best at epoch 54,
+                   13% worse by 99);
+      plateau:     no improvement over 1% of its best for max(30, 5% of the planned epochs).
+    Never before max(30, 5% of the plan). Returns the reason, or ''."""
     if os.environ.get('D2D_EARLY_STOP', '1') == '0' or not history:
         return ''
     planned = int(cfg.num_epochs)
-    patience = max(50, int(0.1 * planned))
+    patience = max(30, int(0.05 * planned))
     v = [float(r['val_loss']) for r in history if r.get('val_loss') is not None]
     epoch = int(history[-1]['epoch'])
-    if epoch < max(int(0.2 * planned), patience) or len(v) <= patience:
+    if epoch < patience or len(v) <= 20:
         return ''
-    best_before = min(v[:-patience])
-    recent = min(v[-patience:])
-    if recent > best_before * 0.99:
-        return (f'validation loss improved less than 1% in the last {patience} epochs '
-                f'(best {min(v):.4f}); the best checkpoint is kept')
+    best = min(v)
+    best_epoch = int(history[v.index(best)]['epoch'])
+    if all(x > 1.05 * best for x in v[-20:]):
+        return (f'validation loss has been over 5% above its best ({best:.4f}, epoch {best_epoch}) for 20 '
+                f'epochs: overfitting; the best checkpoint is kept')
+    if len(v) > patience and min(v[-patience:]) > min(v[:-patience]) * 0.99:
+        return (f'validation loss improved less than 1% in the last {patience} epochs (best {best:.4f}, '
+                f'epoch {best_epoch}); the best checkpoint is kept')
     return ''
 
 

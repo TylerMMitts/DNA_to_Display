@@ -2,6 +2,7 @@
 #
 #     python -m d2d.launch_trainer <dataset> litevae
 #     python -m d2d.launch_trainer <dataset> diffusion        (DIFFUSION_SIZE picks the size)
+#     python -m d2d.launch_trainer <dataset> both             (LiteVAE, then diffusion)
 #     python -m d2d.launch_trainer <dataset> litevae|diffusion|both --dry-run
 #
 # --dry-run is a smoke test light enough for the laptop: the trainer runs its whole
@@ -382,10 +383,16 @@ def dry_run(name, which):
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:] if a != '--dry-run']
     dry_flag = len(args) < len(sys.argv) - 1
-    if len(args) != 2 or args[1] not in (*TRAINERS, *(('both',) if dry_flag else ())):
-        raise SystemExit('usage: python -m d2d.launch_trainer <dataset> litevae|diffusion\n'
-                         '       python -m d2d.launch_trainer <dataset> litevae|diffusion|both --dry-run')
+    if len(args) != 2 or args[1] not in (*TRAINERS, 'both'):
+        raise SystemExit('usage: python -m d2d.launch_trainer <dataset> litevae|diffusion|both [--dry-run]')
     if dry_flag:
         dry_run(*args)
+    elif args[1] == 'both':
+        # Each trainer in its own process: run() patches sys.modules for one trainer.
+        import subprocess
+        for w in ('litevae', 'diffusion'):
+            code = subprocess.call([sys.executable, '-u', '-m', 'd2d.launch_trainer', args[0], w])
+            if code:
+                raise SystemExit(f'd2d: {w} training stopped with exit code {code}; nothing after it was started')
     else:
         run(*args)

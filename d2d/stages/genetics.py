@@ -144,7 +144,9 @@ class Genetics(Stage):
                 zt = z[rows]
                 feats = {'all_markers': zt}
                 pcs = pca.transform(zt)
-                for lab, t in (('pca_80', 0.8), ('pca_95', 0.95)):
+                # Every target the rule can choose (it steps down to 50% when 80% would need more
+                # PCs than half the lines), so the agent can see what a lower target costs.
+                for lab, t in (('pca_50', 0.5), ('pca_80', 0.8), ('pca_90', 0.9), ('pca_95', 0.95)):
                     kk = pcs_for.get(f'{int(t * 100)}%') or pcs.shape[1]
                     feats[lab] = pcs[:, :kk]
                 for w, lab in ((200, 'windows_200'), (window_size, 'windows_tuned')):
@@ -273,11 +275,30 @@ def pca_target(report, target):
     """A PCA variance target that does not need more PCs than half the lines (more would let
     the encoder name each line rather than describe it)."""
     pcs = report.get('pcs_for_variance') or {}
+    capped = None
     for t in [x for x in (0.95, 0.9, 0.8, 0.5) if x <= target]:
         k = pcs.get(f'{int(t * 100)}%')
         if k is not None and k <= 0.5 * report['n_lines']:
-            return t
-    return min(target, 0.8)
+            capped = t
+            break
+    if capped is None:
+        return min(target, 0.8)
+    # The cap guards against memorising lines, which cross-validation cannot see; but a capped
+    # target that loses the trait signal is worse (GLO-Roots: 50% r -0.03, 80% r 0.17). Then the
+    # requested target is kept, as the agents chose when they saw the numbers.
+    cv = report.get('trait_cv') or []
+    if capped < target and cv:
+        def mean_r(col):
+            v = [c[col] for c in cv if c.get(col) is not None]
+            return float(np.mean(v)) if v else None
+        lo = mean_r(f'pca_{int(capped * 100)}')
+        scored = [(mean_r(f'pca_{int(t * 100)}'), t) for t in (0.8, 0.9, 0.95) if capped < t <= target]
+        scored = [(r, t) for r, t in scored if r is not None]
+        if lo is not None and scored:
+            r_best, t_best = max(scored)
+            if r_best - lo > 0.05:
+                return t_best
+    return capped
 
 
 def encoding_env(d, encoding):

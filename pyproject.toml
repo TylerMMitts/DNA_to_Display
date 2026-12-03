@@ -40,6 +40,8 @@ dependencies = [
     "fastapi>=0.110",
     "uvicorn>=0.29",
     "anthropic>=0.70",
+    "h5py>=3.16.0",
+    "rdata>=0.11.2",
 ]
 
 [project.optional-dependencies]

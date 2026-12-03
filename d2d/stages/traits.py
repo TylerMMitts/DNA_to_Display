@@ -81,7 +81,9 @@ class Traits(Stage):
         m.to_csv(out / 'trial_measurements.csv', index=False)
 
         imported = pd.read_csv(ds.traits_path) if ds.traits_path.exists() else None
-        imp_cols = [c for c in (imported.columns if imported is not None else []) if c not in ('line', 'image_id')]
+        # Measurements only: an ID column carried along (a file name) is not averaged.
+        imp_cols = [c for c in (imported.columns if imported is not None else [])
+                    if c not in ('line', 'image_id') and pd.api.types.is_numeric_dtype(imported[c])]
         line_means = m.groupby('line').mean(numeric_only=True)
         if imported is not None and 'image_id' in imported:
             imp_line = imported.groupby('line')[imp_cols].mean()

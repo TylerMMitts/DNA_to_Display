@@ -1,8 +1,8 @@
 # Runs the project's own trainers on a d2d dataset without changing a file of them.
 #
 #     python -m d2d.launch_trainer <dataset> litevae
-#     python -m d2d.launch_trainer <dataset> diffusion        (DIFFUSION_SIZE picks the size)
-#     python -m d2d.launch_trainer <dataset> both             (LiteVAE, then diffusion)
+#     python -m d2d.launch_trainer <dataset> both             (LiteVAE, then every planned diffusion run)
+#     python -m d2d.launch_trainer <dataset> diffusion        (every planned run; DIFFUSION_SIZE set = that size only)
 #     python -m d2d.launch_trainer <dataset> litevae|diffusion|both --dry-run
 #
 # --dry-run is a smoke test light enough for the laptop: the trainer runs its whole
@@ -380,6 +380,78 @@ def dry_run(name, which):
         shutil.rmtree(dry, ignore_errors=True)
 
 
+def encoding_of(run_name):
+    """The SNP encoding a diffusion run used, from its folder name (the trainer names runs
+    diffusion_<dataset>_<size>_<split>_<encoding settings>_vaev3; PCA adds no marker)."""
+    for enc in ('hybrid', 'windows', 'qtlonly', 'qtl_only'):
+        if enc in run_name:
+            return 'qtlonly' if enc == 'qtl_only' else enc
+    return 'pca'
+
+
+def planned_runs(ds):
+    """Every diffusion run the training stage planned: each size times each encoding genetics
+    left to compare. The job scripts, d2d.train and this launcher all train this list."""
+    cfg = ds.config()
+    sizes = (cfg.get('training') or {}).get('sizes') or ['medium']
+    compare = (cfg.get('genetics') or {}).get('compare') or []
+    return [(s, dict(c['env'])) for s in sizes for c in compare] or [(s, {}) for s in sizes]
+
+
+def run_finished(ds, size, extra):
+    """A planned run is finished when its results folder has run_summary.json (the trainer
+    writes it only at the end, early stop included)."""
+    base = (ds.config().get('training') or {}).get('env') or {}
+    enc = str(extra.get('WIDIV_SNP_ENCODING') or base.get('WIDIV_SNP_ENCODING') or 'pca').replace('qtl_only', 'qtlonly')
+    return any((p / 'run_summary.json').exists() and encoding_of(p.name) == enc
+               for p in (ROOT / 'results' / 'training').glob(f'diffusion_{ds.name}_{size}_*'))
+
+
+def litevae_finished(ds):
+    """The LiteVAE is finished when its _best.pt exists and its history either reached the
+    planned epochs or meets the early-stop rule (it stops itself without a final checkpoint)."""
+    import json
+    name = f'litevae_{ds.name}_v3'
+    hist = ROOT / 'results' / 'training' / name / 'training_history.json'
+    if not (ROOT / 'models' / name / f'{name}_best.pt').exists() or not hist.exists():
+        return False
+    history = json.loads(hist.read_text(encoding='utf-8'))
+    planned = int(((ds.config().get('training') or {}).get('env') or {}).get('WIDIV_LITEVAE_EPOCHS') or 0)
+    return bool(history) and ((planned and int(history[-1]['epoch']) >= planned)
+                              or bool(litevae_should_stop(history, types.SimpleNamespace(num_epochs=planned or 1))))
+
+
+def train_planned(name, which):
+    """'both' (LiteVAE, then every planned diffusion run) or 'diffusion' with no DIFFUSION_SIZE
+    set (every planned diffusion run). Each run in its own process, since run() patches
+    sys.modules for one trainer; finished runs are skipped, so the command can be repeated."""
+    import subprocess
+    ds = Dataset(name)
+    if not ds.config_path.exists():
+        raise SystemExit(f'no d2d dataset {name!r} in {ROOT}')
+    runs = planned_runs(ds)
+
+    def label(size, extra):
+        return size + (f" {extra['WIDIV_SNP_ENCODING']}" if extra.get('WIDIV_SNP_ENCODING') else '')
+    print(f"d2d: {len(runs)} planned diffusion run(s) for {name}: {', '.join(label(s, e) for s, e in runs)}"
+          + (', after the LiteVAE' if which == 'both' else ''), flush=True)
+    steps = ([('litevae', {})] if which == 'both' else []) + [('diffusion', {**e, 'DIFFUSION_SIZE': s}) for s, e in runs]
+    for w, extra in steps:
+        if w == 'litevae' and litevae_finished(ds):
+            print('d2d: LiteVAE already finished; skipping it', flush=True)
+            continue
+        if w == 'diffusion':
+            what = label(extra['DIFFUSION_SIZE'], extra)
+            if run_finished(ds, extra['DIFFUSION_SIZE'], extra):
+                print(f'd2d: diffusion {what} already finished; skipping it', flush=True)
+                continue
+            print(f'\nd2d: diffusion {what}', flush=True)
+        code = subprocess.call([sys.executable, '-u', '-m', 'd2d.launch_trainer', name, w],
+                               env={**os.environ, **{k: str(v) for k, v in extra.items()}})
+        if code:
+            raise SystemExit(f'd2d: {w} training stopped with exit code {code}; the runs after it were not started')
+
+
 if __name__ == '__main__':
     args = [a for a in sys.argv[1:] if a != '--dry-run']
     dry_flag = len(args) < len(sys.argv) - 1
@@ -387,12 +459,7 @@ if __name__ == '__main__':
         raise SystemExit('usage: python -m d2d.launch_trainer <dataset> litevae|diffusion|both [--dry-run]')
     if dry_flag:
         dry_run(*args)
-    elif args[1] == 'both':
-        # Each trainer in its own process: run() patches sys.modules for one trainer.
-        import subprocess
-        for w in ('litevae', 'diffusion'):
-            code = subprocess.call([sys.executable, '-u', '-m', 'd2d.launch_trainer', args[0], w])
-            if code:
-                raise SystemExit(f'd2d: {w} training stopped with exit code {code}; nothing after it was started')
+    elif args[1] == 'both' or (args[1] == 'diffusion' and not os.environ.get('DIFFUSION_SIZE')):
+        train_planned(*args)
     else:
         run(*args)

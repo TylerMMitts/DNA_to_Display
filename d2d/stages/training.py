@@ -182,6 +182,9 @@ class Training(Stage):
             '  mkdir -p d2d/workspace/results/training/slurm\n'
             f'  sbatch {rel}/train_litevae.sbatch\n'
             f'  sbatch {rel}/train_diffusion.sbatch   (after the LiteVAE)\n'
+            'or, without SLURM, on a GPU node (every planned run one after another; finished ones skipped):\n'
+            f'  python -u -m d2d.launch_trainer {ds.name} both\n'
+            'Do not set DIFFUSION_SIZE for that command: it would train that one size only.\n'
             'Training writes only inside d2d/workspace/ (models/ and results/training/).\n\n'
             + '\n'.join(f'scp -r {p} {host}:{remote}/{p}' for p in copy) + '\n', newline='\n')
         ds.update_config(training={'sizes': d['sizes'], 'litevae_epochs': d['litevae_epochs'],

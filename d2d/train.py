@@ -18,6 +18,7 @@ import sys
 import zipfile
 
 from . import system
+from .launch_trainer import planned_runs, run_finished
 from .project import PROJECT_ROOT, ROOT, Dataset
 
 
@@ -33,9 +34,6 @@ def litevae_done(ds, env):
     return (d / f"litevae_{ds.name}_v3_epoch_{env['WIDIV_LITEVAE_EPOCHS']}.pt").exists()
 
 
-def diffusion_done(ds, size):
-    return any((p / 'run_summary.json').exists()
-               for p in (ROOT / 'results' / 'training').glob(f'diffusion_{ds.name}_{size}_*'))
 
 
 def machine_check(force):
@@ -124,11 +122,13 @@ def main(argv=None):
         else:
             step(env, 'd2d.launch_trainer', name, 'litevae')
     if what in ('all', 'diffusion'):
-        for size in sizes:
-            if diffusion_done(ds, size):
-                print(f'\ndiffusion {size} already finished; skipping it')
+        # Every planned run: each size times each encoding genetics left to compare.
+        for size, extra in planned_runs(ds):
+            what = size + (f" {extra['WIDIV_SNP_ENCODING']}" if extra.get('WIDIV_SNP_ENCODING') else '')
+            if run_finished(ds, size, extra):
+                print(f'\ndiffusion {what} already finished; skipping it')
                 continue
-            step({**env, 'DIFFUSION_SIZE': size}, 'd2d.launch_trainer', name, 'diffusion')
+            step({**env, **extra, 'DIFFUSION_SIZE': size}, 'd2d.launch_trainer', name, 'diffusion')
     if what == 'all':
         pack(ds)
     print('\ndone.')

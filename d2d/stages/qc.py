@@ -6,6 +6,10 @@
 #             overfitting, convergence
 #   outputs   the latest training previews and any generated set, against real
 #             training images: flat, off-brightness, mode collapse, copies
+#   candidates the saved checkpoints of each diffusion run, rendered for the same
+#             held-out lines and seeds at full sampling steps next to real images of
+#             those lines, with background noise measured against the real images:
+#             the latest previews show the last epoch, which is rarely the one kept
 #
 # The agent is only consulted when a check fires: it looks at the previews next
 # to real images and says what went wrong and what to do (stop and restart from
@@ -43,7 +47,13 @@ class QC(Stage):
                 figures[run['name']] = contact_sheet(previews + real[:6], out / f"{run['name']}_previews.png",
                                                      labels=[p.stem for p in previews] + ['real'] * len(real[:6]),
                                                      title=f"{run['name']}: latest previews, then real images")
-            runs.append({'run': run['name'], 'kind': run['kind'], **Q.summary(h, run['kind']), 'issues': issues})
+            entry = {'run': run['name'], 'kind': run['kind'], **Q.summary(h, run['kind']), 'issues': issues}
+            if run['kind'] == 'diffusion' and meta is not None:
+                cand = render_candidates(ds, run, entry, meta, out)
+                if cand:
+                    entry['candidates'] = cand['table']
+                    figures[run['name'] + '_candidates'] = cand['figure']
+            runs.append(entry)
         gen = sorted((ds.results_dir / 'analysis' / 'generated').glob('*/*.png'))[:200]
         gen_issues = Q.check_images(gen, real, train_real=real) if gen else []
         return {'excluded_inputs': len(inputs), 'excluded_examples': inputs[:10], 'runs': runs,
@@ -59,7 +69,10 @@ class QC(Stage):
 
     def attachments(self, ds, report):
         bad = {r['run'] for r in report['runs'] if any(i['severity'] != 'info' for i in r['issues'])}
-        return [p for k, p in report.get('_figures', {}).items() if k in bad][:2]
+        figs = report.get('_figures', {})
+        # The candidate sheet first: it shows the epochs that can be kept, not just the last one.
+        return ([p for k, p in figs.items() if k.endswith('_candidates') and k[:-11] in bad]
+                + [p for k, p in figs.items() if k in bad])[:2]
 
     def schema(self, ds, report):
         return obj({
@@ -96,11 +109,96 @@ class QC(Stage):
     def prompt(self, ds, report):
         return ('Review the training runs and their latest previews against real images. Say '
                 'whether each problem is real, what caused it, and the concrete fix (stop and '
-                'restart from an epoch, exclude images, choose another checkpoint).')
+                'restart from an epoch, exclude images, choose another checkpoint). Choose the '
+                'checkpoint from the candidate sheet (each saved epoch rendered for the same held-out '
+                'lines and seeds, real images in the last row) and its background_noise column (1.0 is '
+                'as noisy as the real images): among epochs that do not memorise, prefer clean, '
+                'realistic images over a slightly higher held-out gain.')
 
     def apply(self, ds, d):  # noqa: D401
         ds.update_config(qc={'verdict': d['verdict'], 'recommended_checkpoint': d['recommended_checkpoint']})
         return {'summary': f"QC {d['verdict']}: {len(d['issues'])} issues", 'verdict': d['verdict']}
+
+
+CANDIDATE_LINES = 3
+CANDIDATE_SEEDS = 2
+MAX_CANDIDATES = 6
+
+
+def background_noise(path):
+    """High-frequency energy in the background of an image: mean absolute difference from a
+    blurred copy, over pixels whose blurred intensity is near the border median (the backdrop)."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    im = Image.open(path).convert('L')
+    a = np.asarray(im, float)
+    blur = np.asarray(im.filter(ImageFilter.GaussianBlur(2)), float)
+    edge = np.concatenate([blur[:8].ravel(), blur[-8:].ravel(), blur[:, :8].ravel(), blur[:, -8:].ravel()])
+    bg = np.abs(blur - np.median(edge)) < max(8.0, 0.5 * edge.std())
+    return float(np.abs(a - blur)[bg].mean()) if bg.sum() > 0.05 * bg.size else float('nan')
+
+
+def render_candidates(ds, run, entry, meta, out):
+    """Saved checkpoints of a diffusion run rendered for the same held-out lines and seeds
+    (50 sampling steps) next to real images of those lines, with background noise relative to
+    the real images. Images are kept, so a rerun only renders new checkpoints."""
+    import re
+    import numpy as np
+    from ..generate import generate
+    from ..project import ROOT
+    model_dir = ROOT / 'models' / run['name']
+    found = {}
+    for c in sorted(model_dir.glob('*.pt')) if model_dir.exists() else []:
+        m = re.search(r'_epoch_(\d+)$', c.stem)
+        if m:
+            found[int(m.group(1))] = c
+        elif c.stem.endswith('_best'):
+            found.setdefault('best', c)
+    if not found:
+        return None
+    keep = [e for e in (entry.get('selected_epoch'),) if e in found]
+    keep += [e for e in sorted(k for k in found if k != 'best') if e not in keep]
+    if 'best' in found:
+        keep.append('best')
+    keep = keep[:MAX_CANDIDATES]
+    import torch
+    first = torch.load(found[keep[0]], map_location='cpu', weights_only=False)
+    lines = [str(g) for g in first.get('val_genotypes', [])][:CANDIDATE_LINES]
+    if not lines:
+        return None
+    rows, labels, table = [], [], []
+    base = out / 'candidates' / run['name']
+    for e in keep:
+        tag = f'epoch_{e}' if e != 'best' else 'best_val'
+        d = base / tag
+        try:
+            generate(ds, found[e], 'validation', CANDIDATE_SEEDS, d, lines=lines)
+        except Exception as ex:  # noqa: BLE001  one checkpoint failing must not stop QC
+            table.append({'checkpoint': tag, 'error': str(ex)[:200]})
+            continue
+        imgs = [d / f'{g}_seed{s}.png' for g in lines for s in range(CANDIDATE_SEEDS)]
+        rows += imgs
+        labels += [f'{tag} {g} s{s}' for g in lines for s in range(CANDIDATE_SEEDS)]
+        table.append({'checkpoint': tag, 'epoch': e if e != 'best' else None,
+                      'noise': float(np.nanmean([background_noise(p) for p in imgs]))})
+    real, real_labels = [], []
+    for g in lines:      # real images of the same lines, one per column (repeated if a line has fewer)
+        files = list(meta.loc[meta.genotype.astype(str) == g, 'scaled_filename'])
+        for s in range(CANDIDATE_SEEDS):
+            if files:
+                real.append(ds.scaled_dir() / files[s % len(files)])
+                real_labels.append(f'real {g}')
+    real_noise = float(np.nanmean([background_noise(p) for p in real])) if real else float('nan')
+    for r in table:
+        if 'noise' in r:
+            n = r.pop('noise')
+            r['background_noise'] = round(n / real_noise, 2) if real_noise and real_noise == real_noise else None
+    rows += real
+    labels += real_labels
+    fig = contact_sheet(rows, out / f"{run['name']}_candidates.png", labels=labels,
+                        cols=CANDIDATE_LINES * CANDIDATE_SEEDS,
+                        title=f"{run['name']}: saved checkpoints (rows), same held-out lines and seeds; real images last")
+    return {'table': table, 'figure': fig}
 
 
 def _kept_note(best, epoch, compared):

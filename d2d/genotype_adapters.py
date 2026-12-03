@@ -24,6 +24,11 @@
 #             'ploidy':     2,           # dosage only (optional)
 #             'categories': [...],       # probability only: the K labels (e.g. founder names)
 #             'chr':  [...], 'pos': [...],   # optional, one per marker (genome order for window encodings)
+#             'traits':  {'lines': [...], 'columns': {'name': [float, ...]}},   # optional: phenotypes stored
+#                        # with the genotypes (an R file's yield table); one value per line, or several rows
+#                        # per line (averaged). Also a pandas DataFrame indexed by line ID.
+#             'kinship': {'lines': [...], 'matrix': [[...]]},   # optional: a relatedness matrix stored with
+#                        # them (an R file's pedigree matrix), so the kinship cross-check can run.
 #         }
 # plus, in the intake decision, spot_checks: >= 5 {line, marker, value} the agent read straight
 # from the raw file (a grep or a byte offset, not through the adapter).
@@ -40,7 +45,7 @@ import pandas as pd
 
 ALLOWED_IMPORTS = {'numpy', 'pandas', 'gzip', 'bz2', 'lzma', 'zipfile', 'tarfile', 'csv', 'struct', 're', 'json',
                    'pathlib', 'math', 'collections', 'itertools', 'io', 'functools', 'string', 'typing',
-                   'h5py', 'pyarrow', 'scipy'}
+                   'h5py', 'pyarrow', 'scipy', 'rdata'}
 FORBIDDEN_CALLS = {'eval', 'exec', 'compile', '__import__', 'globals', 'locals', 'vars', 'getattr', 'setattr',
                    'delattr', 'input', 'breakpoint'}
 FORBIDDEN_METHODS = {'to_csv', 'to_parquet', 'to_excel', 'to_pickle', 'to_hdf', 'to_feather', 'write', 'writelines',
@@ -96,6 +101,28 @@ meta['lines'] = [str(x) for x in r['lines']]; meta['markers'] = [str(x) for x in
 for k in ('chr', 'pos', 'categories'):
     if k in meta and meta[k] is not None:
         meta[k] = [x if isinstance(x, (int, float)) else str(x) for x in list(meta[k])]
+
+
+def _num(x):
+    try:
+        f = float(x)
+    except (TypeError, ValueError):
+        return None
+    return None if f != f else f
+
+
+t = r.get('traits')
+if t is not None:
+    if hasattr(t, 'columns') and hasattr(t, 'index'):          # a pandas DataFrame indexed by line
+        t = {'lines': list(t.index), 'columns': {c: list(t[c]) for c in t.columns}}
+    meta['traits'] = {'lines': [str(x) for x in t['lines']],
+                      'columns': {str(c): [_num(x) for x in v] for c, v in t['columns'].items()}}
+k = r.get('kinship')
+if k is not None:
+    if hasattr(k, 'columns') and hasattr(k, 'index'):
+        k = {'lines': list(k.index), 'matrix': np.asarray(k, float)}
+    meta['kinship'] = {'lines': [str(x) for x in k['lines']],
+                       'matrix': [[_num(x) for x in row] for row in np.asarray(k['matrix'], float)]}
 if vals.dtype == object:
     vals = np.vectorize(lambda v: '' if v is None or (isinstance(v, float) and v != v) or v == -1 else str(v))(vals).astype(str)
 np.save(sys.argv[3], vals, allow_pickle=False)
@@ -206,6 +233,16 @@ def verify(result, spot_checks=(), kinship=None):
             r = float(np.corrcoef(grm[iu], k[iu])[0, 1])
             add('kinship agreement', r > 0.2, f'relatedness from the adapter vs the dataset kinship: r {r:.2f} '
                                               f'over {len(common)} lines')
+    t = result.get('traits')
+    if t is not None:
+        cols = t.get('columns') or {}
+        n = len(t.get('lines') or [])
+        same = all(len(v) == n for v in cols.values())
+        filled = [c for c, v in cols.items() if sum(x is not None for x in v) >= 0.5 * max(n, 1)]
+        overlap = len(set(t.get('lines') or []) & set(lines)) / max(len(set(t.get('lines') or [])), 1)
+        add('traits', bool(cols) and same and bool(filled) and overlap >= 0.5,
+            f'{len(cols)} trait columns over {n} rows ({len(filled)} at least half filled); '
+            f'{overlap:.0%} of their line IDs are genotyped lines')
     return {'ok': all(c['ok'] for c in checks), 'checks': checks}
 
 

@@ -480,7 +480,8 @@ class Intake(Stage):
                 'marker_map_snp_column': string(), 'chr_column': string(), 'pos_column': string(),
             }),
             'traits': obj({
-                'path': string('"" if the dataset has no trait table.'),
+                'path': string('"" if the dataset has no trait table, or when the genotype adapter returns the '
+                               'traits (then level "line" and the trait names in columns).'),
                 'id_column': string(), 'level': string(enum=['none', 'line', 'image']),
                 'columns': array(string(), 'The trait columns (measurements), not IDs or covariates.'),
             }),
@@ -685,7 +686,15 @@ class Intake(Stage):
 
         # Traits (line means or per image).
         n_traits = 0
-        if d['traits']['level'] != 'none' and d['traits']['path']:
+        adapter_traits = ds.dataset_dir / 'adapter' / 'traits.csv'
+        if d['traits']['level'] != 'none' and not d['traits']['path'] and d['genotypes'].get('format') == 'adapter' \
+                and adapter_traits.exists():
+            # Traits the genotype adapter read from the same file (an R object's phenotype table).
+            t = pd.read_csv(adapter_traits, dtype={'line': str})
+            cols = [c for c in (d['traits']['columns'] or [c for c in t.columns if c != 'line']) if c in t.columns]
+            t[['line'] + cols].to_csv(ds.traits_path, index=False)
+            n_traits = len(cols)
+        elif d['traits']['level'] != 'none' and d['traits']['path']:
             t = _read_table(src / d['traits']['path'])
             cols = [c for c in d['traits']['columns'] if c in t.columns]
             out = t[[d['traits']['id_column']] + cols].copy()
@@ -937,7 +946,7 @@ def _load_genotypes(src, g, ds=None):
 
 
 GENETIC_LIKE = {'.bed', '.bim', '.fam', '.pgen', '.pvar', '.psam', '.bgen', '.npy', '.npz', '.h5', '.hdf5',
-                '.rds', '.rdata', '.geno', '.ped', '.map', '.gds', '.zarr', '.txt', '.dat'}
+                '.rds', '.rdata', '.rda', '.geno', '.ped', '.map', '.gds', '.zarr', '.txt', '.dat'}
 
 
 def _preview(path, src):
@@ -974,11 +983,16 @@ def _load_with_adapter(src, g, ds):
     d2d's table. A failed check stops intake with the report, for the agent to fix the adapter."""
     from .. import genotype_adapters as GA
     workdir = (ds.dataset_dir if ds is not None else src) / 'adapter'
+    (workdir / 'traits.csv').unlink(missing_ok=True)       # never a previous run's traits
     try:
         result = GA.run(g.get('adapter_code') or '', src, workdir)
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f'genotype adapter: {e}')
-    report = GA.verify(result, g.get('spot_checks') or [], _kinship(src))
+    kin = _kinship(src)
+    if kin is None and result.get('kinship'):           # a relatedness matrix stored with the genotypes
+        k = result['kinship']
+        kin = pd.DataFrame(k['matrix'], index=k['lines'], columns=k['lines']).apply(pd.to_numeric, errors='coerce')
+    report = GA.verify(result, g.get('spot_checks') or [], kin)
     write_json(workdir / 'verification.json', report)
     if not report['ok']:
         failed = [f"{c['check']}: {c['detail']}" for c in report['checks'] if not c['ok']]
@@ -987,6 +1001,11 @@ def _load_with_adapter(src, g, ds):
     suf = g.get('id_strip_suffix') or ''
     if suf:
         lines = [l[:-len(suf)] if l.endswith(suf) else l for l in lines]
+    if result.get('traits'):                            # phenotypes stored with the genotypes
+        t = result['traits']
+        tr = pd.DataFrame(t['columns'])
+        tr.insert(0, 'line', [l[:-len(suf)] if suf and l.endswith(suf) else l for l in t['lines']])
+        tr.to_csv(workdir / 'traits.csv', index=False)
     return lines, cols, x, snp_map
 
 

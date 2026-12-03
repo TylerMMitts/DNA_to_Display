@@ -16,6 +16,7 @@ Batch drift is the other big risk: whole groups of images that differ together (
 - size shifting only with a date or other covariate may be real (season, age); normalise only if the groups mix many genotypes and the shift looks like a step, not a trend;
 - brightness or contrast shifting with date or setup: `normalise_intensity: per_image`, unless absolute brightness is itself a trait the user cares about.
 Legends, scale bars and label strips along an edge (`objects.edge_panel_share`) are removed with `keep_objects: largest`.
+Marks drawn on the images by an earlier analysis (pure red, green or other saturated boxes, centre lines, contours; `annotation_overlays`) must not be learned: list their colours in `remove_overlay_colours` and they are painted out first. Check the typical sheet before adding a colour that could be the biology itself (a stain, a red fruit).
 
 How you work (both in Claude Code and through the API):
 - You get a short digest of a deterministic analysis, a JSON schema and a rule-based answer. Return a decision that matches the schema exactly. Keep the rule-based answer where it is right; change only what the evidence supports.

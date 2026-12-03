@@ -303,6 +303,8 @@ class Images(Stage):
                         'detail': 'edge panels are extra objects along an image edge: legends, scale bars, '
                                   'label strips'},
             'groupings': sorted({r['grouping'] for r in drift_rows}),
+            # Pure-colour marks drawn on the images (boxes, lines, contours from an earlier analysis).
+            'annotation_overlays': overlay_survey(list(index.set_index('image_id').loc[sample.image_id].source_path)),
             'outliers_judged_within': by or 'all images',
             'drift': [{k: v for k, v in r.items() if not k.startswith('_')} for r in drift_rows[:20]],
             'drift_flagged': [f"{r['label']} shifts with {r['grouping']} ({r['eta2']:.0%} of its variance"
@@ -337,6 +339,8 @@ class Images(Stage):
                                         'objects', 'drift_flagged', 'duplicates', 'n_flagged')}
         d['drift_top'] = report.get('drift', [])[:6]
         d['flagged_first'] = report['flagged'][:10]
+        d['annotation_overlays'] = {c: v for c, v in (report.get('annotation_overlays') or {}).items()
+                                    if v['images_marked'] > 0}
         return d
 
     def attachments(self, ds, report):
@@ -372,11 +376,27 @@ class Images(Stage):
                                           'of its subject pixels; removes exposure and display-style '
                                           'differences, and with them absolute brightness as a trait.',
                                           enum=['none', 'per_image']),
+            'remove_overlay_colours': array(string(enum=list(OVERLAY_COLOURS)),
+                                            'Pure-colour annotation marks drawn on the images by an earlier '
+                                            'analysis (boxes, centre lines, contours), painted out before anything '
+                                            'else; [] for none. report.annotation_overlays says how many images carry '
+                                            'each colour. Only drawn marks, never a colour that is the biology.'),
             'exclude': array(obj({'image_id': string(), 'reason': string()})),
             'notes': NOTES,
         })
 
     def default_decision(self, ds, report):
+        d = self._default(ds, report)
+        # Drawn marks in most images: painted out in every preparation.
+        marks = [c for c, v in (report.get('annotation_overlays') or {}).items() if v['images_marked'] >= 0.8]
+        d['remove_overlay_colours'] = marks
+        if marks:
+            d['notes'] = (d.get('notes', '') + f" Annotation marks ({', '.join(marks)}) drawn on "
+                          f"{min(report['annotation_overlays'][c]['images_marked'] for c in marks):.0%} or more of the "
+                          'images are painted out first.').strip()
+        return d
+
+    def _default(self, ds, report):
         s = report['subject']
         upright = s['elongation_median'] > 1.5 and s['axis_consistency'] > 0.6
         dark_bg = report['background']['majority'] == 'black'
@@ -499,7 +519,8 @@ class Images(Stage):
                                  'colour': d['colour'], 'augmentation': d['augmentation'],
                                  'keep_objects': d.get('keep_objects', 'all'),
                                  'normalise_scale_by': d.get('normalise_scale_by', ''),
-                                 'normalise_intensity': d.get('normalise_intensity', 'none')},
+                                 'normalise_intensity': d.get('normalise_intensity', 'none'),
+                                 'remove_overlay_colours': d.get('remove_overlay_colours') or []},
                          pipeline={'upright': d['augmentation'] != 'dihedral8', 'image_size': TARGET})
         n_over = int((~meta.fits_canvas).sum())
         return {'summary': f'{len(meta)} training images written, {len(excluded)} excluded'
@@ -549,7 +570,9 @@ def whole_frame(report, exclude=(), scale_by=''):
             'center_on_subject': False, 'invert': False, 'flatten_background': False,
             'colour': 'grey' if report['colourfulness_median'] < 0.02 else 'rgb',
             'augmentation': 'dihedral8', 'rescale_to_um_per_px': 0.0, 'keep_objects': 'all',
-            'normalise_scale_by': scale_by, 'normalise_intensity': 'none', 'exclude': list(exclude)}
+            'normalise_scale_by': scale_by, 'normalise_intensity': 'none', 'exclude': list(exclude),
+            'remove_overlay_colours': [c for c, v in (report.get('annotation_overlays') or {}).items()
+                                       if v['images_marked'] >= 0.8]}
 
 
 def _content_share(src, d):
@@ -600,6 +623,62 @@ def _detail_kept(ds, d, whole, n=8):
     return float(np.median(shares)) if shares else None
 
 
+# Annotation marks drawn on images by an earlier analysis (bounding boxes, centre lines, contours)
+# are pure, saturated colours that photographs of biology do not contain: each channel either
+# >= 225 or <= 30. Painted out (filled from the surrounding pixels) before anything else, so the
+# model never learns them. G2F ear scans carry pure red boxes and zig-zag lines on every image.
+OVERLAY_COLOURS = {'red': (1, 0, 0), 'green': (0, 1, 0), 'blue': (0, 0, 1),
+                   'yellow': (1, 1, 0), 'magenta': (1, 0, 1), 'cyan': (0, 1, 1)}
+
+
+def overlay_mask(a8, colours):
+    """Pixels of the named pure colours in a uint8 RGB array, grown by one pixel (the
+    anti-aliased edge of a drawn line)."""
+    m = np.zeros(a8.shape[:2], bool)
+    for c in colours:
+        want = OVERLAY_COLOURS[c]
+        hit = np.ones(a8.shape[:2], bool)
+        for ch, on in enumerate(want):
+            hit &= (a8[..., ch] >= 225) if on else (a8[..., ch] <= 30)
+        m |= hit
+    if m.any():
+        from scipy import ndimage
+        m = ndimage.binary_dilation(m, iterations=1)
+    return m
+
+
+def remove_overlays(im, colours):
+    """The image with annotation marks of the given colours filled in from their surroundings."""
+    if not colours:
+        return im
+    import cv2
+    a8 = np.asarray(im.convert('RGB'))
+    m = overlay_mask(a8, colours)
+    if not m.any():
+        return im
+    return Image.fromarray(cv2.inpaint(np.ascontiguousarray(a8), m.astype(np.uint8), 5, cv2.INPAINT_TELEA))
+
+
+def overlay_survey(paths):
+    """Per pure colour: the share of images carrying it as drawn marks (0.05%-15% of the pixels:
+    a few lines or boxes, not a coloured background or a stained subject) and the median share."""
+    out = {}
+    shares = {c: [] for c in OVERLAY_COLOURS}
+    for p in paths:
+        try:
+            a8 = np.asarray(open_rgb(p, 1200))
+        except Exception:  # noqa: BLE001
+            continue
+        for c in OVERLAY_COLOURS:
+            shares[c].append(float(overlay_mask(a8, [c]).mean()))
+    for c, v in shares.items():
+        if not v:
+            continue
+        marked = [x for x in v if 0.0005 <= x <= 0.15]
+        out[c] = {'images_marked': round(len(marked) / len(v), 3), 'median_share': round(float(np.median(v)), 4)}
+    return out
+
+
 def _prepare_one(job):
     src, dst, d, px_um, factor = job
     try:
@@ -614,7 +693,7 @@ def render(src, d, px_um, factor, label=None, erase=True):
     """The prepared 512 px image and whether its subject fit the canvas. Given a label image
     the size of the source (a tissue or instance mask), also returns that label carried
     through the same rescale, crop and resize, nearest neighbour, so it lines up exactly."""
-    im = open_rgb(src)
+    im = remove_overlays(open_rgb(src), d.get('remove_overlay_colours') or [])
     f = factor
     if d['rescale_to_um_per_px'] and px_um:
         f *= px_um / d['rescale_to_um_per_px']

@@ -295,7 +295,7 @@ class Intake(Stage):
                 images.append(p)
             elif name.endswith(('.vcf', '.vcf.gz')):
                 vcfs.append(p)
-            elif name.endswith(('.hmp.txt', '.hmp.txt.gz')):
+            elif name.endswith(('.hmp.txt', '.hmp.txt.gz')) or _is_hapmap(p):
                 hapmaps.append(p)
             elif suf in TABLE_EXTENSIONS or name.endswith(('.csv.gz', '.tsv.gz')):
                 tables.append(p)
@@ -411,6 +411,24 @@ class Intake(Stage):
                                          'table_path': path, 'filename_column': str(fc), 'line_column': str(lc),
                                          'to_genotypes': True, 'images_matched': hit,
                                          'share': round(hit / len(stems), 3)})
+        # A row may list several images of one line (a plot scanned twice): the columns that each
+        # map part of the images through the same line column are joined into one mapping.
+        joined = {}
+        for m in mappings:
+            if m.get('mapping') == 'table':
+                joined.setdefault((m['table_path'], m['line_column']), []).append(m)
+        for (path, lc), group in joined.items():
+            cols = sorted({m['filename_column'] for m in group})
+            if len(cols) < 2:
+                continue
+            df = frames_for_lookup[path]
+            vals = _id_str(df[lc]) if lc in df else None
+            lookup = {}
+            for fc in cols:
+                lookup.update(dict(zip(df[fc].astype(str).map(_stem), vals)))
+            hit = sum(lookup.get(s) in geno_ids for s in stems)
+            mappings.append(dict(group[0], filename_column=cols[0], filename_columns=cols,
+                                 images_matched=hit, share=round(hit / len(stems), 3)))
         mappings.sort(key=lambda m: (not m['to_genotypes'], -m['images_matched']))
         # The line IDs: the genotype ID list the best mapping reaches (rows or columns of
         # the genotype table, whichever holds the lines). A trait table, covariate table or
@@ -451,6 +469,9 @@ class Intake(Stage):
                                 'image file name without extension.'),
                 'table_path': string('For method "table": the table listing image files; "" otherwise.'),
                 'table_filename_column': string(), 'table_line_column': string(),
+                'table_filename_columns': array(string(), 'Every column of that table that names image files, '
+                                                'when a row lists several images of one line (a plot scanned '
+                                                'twice); [] when table_filename_column alone.'),
             }),
             'genotypes': obj({
                 'path': string('Relative path of the genotype file.'),
@@ -586,10 +607,12 @@ class Intake(Stage):
                              'ensure_coverage': True}
         if best and best['mapping'] == 'table':
             line_id = {'method': 'table', 'regex': '', 'table_path': best['table_path'],
-                       'table_filename_column': best['filename_column'], 'table_line_column': best['line_column']}
+                       'table_filename_column': best['filename_column'], 'table_line_column': best['line_column'],
+                       'table_filename_columns': best.get('filename_columns', [])}
         else:
             line_id = {'method': 'regex', 'regex': best['regex'] if best else '^(?P<line>.+)$',
-                       'table_path': '', 'table_filename_column': '', 'table_line_column': ''}
+                       'table_path': '', 'table_filename_column': '', 'table_line_column': '',
+                       'table_filename_columns': []}
         # Covariates: every hinted category, and the imaging date (by month) when one date
         # column clearly is it. Several undistinguished dates are left to the agent.
         cands = [c for c in report.get('covariate_candidates', []) if not c['in_genotypes']]
@@ -659,8 +682,10 @@ class Intake(Stage):
         # Image -> line.
         if d['line_id']['method'] == 'table':
             t = _read_table(src / d['line_id']['table_path'])
-            name_to_line = dict(zip(t[d['line_id']['table_filename_column']].astype(str).map(_fname),
-                                    _id_str(t[d['line_id']['table_line_column']])))
+            fcols = d['line_id'].get('table_filename_columns') or [d['line_id']['table_filename_column']]
+            name_to_line = {}
+            for fc in fcols:
+                name_to_line.update(dict(zip(t[fc].astype(str).map(_fname), _id_str(t[d['line_id']['table_line_column']]))))
             line_of = lambda p: name_to_line.get(p.name, name_to_line.get(p.stem))  # noqa: E731
         else:
             rx = re.compile(d['line_id']['regex'])
@@ -670,8 +695,8 @@ class Intake(Stage):
         px_col = d['pixel_size']['table_column']
         px_map = {}
         if px_col and d['line_id']['method'] == 'table':
-            px_map = dict(zip(t[d['line_id']['table_filename_column']].astype(str).map(_fname),
-                              pd.to_numeric(t[px_col], errors='coerce')))
+            for fc in fcols:
+                px_map.update(zip(t[fc].astype(str).map(_fname), pd.to_numeric(t[px_col], errors='coerce')))
         rows, unmatched = [], []
         for i, p in enumerate(paths):
             line = line_of(p)
@@ -887,10 +912,37 @@ def _vcf_samples(path):
     return []
 
 
-def _hapmap_samples(path):
+def _is_hapmap(p):
+    """A HapMap file named without '.hmp.' (e.g. 'zeagbsv27impv5hmp.txt.gz'), known by its header,
+    whose first columns are rs#, alleles, chrom, pos."""
+    name = p.name.lower()
+    if not name.endswith(('.txt', '.txt.gz', '.tsv', '.tsv.gz')):
+        return False
+    try:
+        head = [c.strip().lower() for c in _hapmap_header(p)[0][:4]]
+    except (OSError, UnicodeDecodeError, EOFError):
+        return False
+    return head[:1] == ['rs#'] and 'chrom' in head
+
+
+def _hapmap_header(path):
+    """The HapMap header row's columns and the number of '##' metadata lines above it (TASSEL
+    writes one '##SAMPLE=<...>' line per sample there)."""
     opener = gzip.open if str(path).endswith('.gz') else open
+    skipped = 0
     with opener(path, 'rt', errors='replace') as f:
-        return [s.strip() for s in f.readline().rstrip(chr(13) + chr(10)).split(chr(9))[11:]]
+        for line in f:
+            if line.startswith('##'):
+                skipped += 1
+                if skipped > 1_000_000:
+                    break
+                continue
+            return line.rstrip(chr(13) + chr(10)).split(chr(9)), skipped
+    return [], skipped
+
+
+def _hapmap_samples(path):
+    return [s.strip() for s in _hapmap_header(path)[0][11:]]
 
 
 def _load_genotypes(src, g, ds=None):
@@ -1100,21 +1152,45 @@ def _read_vcf(path):
     return samples, ids, np.clip(x, -1, 2), pd.DataFrame({'snp': ids, 'chr': chrs, 'pos': poss})
 
 
-def _read_hapmap(path):
-    df = pd.read_csv(path, sep='\t', low_memory=False)
-    samples = list(df.columns[11:])
-    calls = df.iloc[:, 11:].astype(str).to_numpy()
-    x = np.full(calls.shape, -1, dtype=np.int8)
-    for i, row in enumerate(calls):
-        alleles = [a for c in row for a in c if a in 'ACGT']
-        if not alleles:
-            continue
-        major = Counter(alleles).most_common(1)[0][0]
-        for j, c in enumerate(row):
-            c = c.strip()
-            if len(c) == 1:
-                c = c * 2
-            if all(a in 'ACGT' for a in c) and len(c) == 2:
-                x[i, j] = sum(a != major for a in c)
-    return samples, list(df.iloc[:, 0].astype(str)), x.T, pd.DataFrame(
-        {'snp': df.iloc[:, 0].astype(str), 'chr': df.iloc[:, 2], 'pos': df.iloc[:, 3]})
+# HapMap calls: two letters ('AG'), two letters with a slash ('A/G') or one IUPAC letter, where
+# R, Y, S, W, K, M are heterozygous and N (or anything else) is missing.
+_IUPAC = {'A': 'AA', 'C': 'CC', 'G': 'GG', 'T': 'TT', 'R': 'AG', 'Y': 'CT', 'S': 'CG', 'W': 'AT',
+          'K': 'GT', 'M': 'AC'}
+
+
+def _hapmap_call(c):
+    """(first, second) allele of one HapMap call as A=1, C=2, G=3, T=4; (0, 0) when missing."""
+    c = str(c).strip().upper().replace('/', '')
+    c = _IUPAC.get(c, 'NN') if len(c) == 1 else c
+    if len(c) != 2 or any(a not in 'ACGT' for a in c):
+        return 0, 0
+    return 'ACGT'.index(c[0]) + 1, 'ACGT'.index(c[1]) + 1
+
+
+def _hapmap_alleles(calls):
+    """Two uint8 arrays (first and second allele, 0 missing) for an array of HapMap call strings:
+    the few distinct strings are decoded once and mapped back."""
+    codes, uniq = pd.factorize(calls.ravel())
+    table = np.array([_hapmap_call(u) for u in uniq] + [(0, 0)], np.uint8)   # code -1 -> last row
+    pairs = table[codes].reshape(*calls.shape, 2)
+    return pairs[..., 0], pairs[..., 1]
+
+
+def _read_hapmap(path, chunk=20000):
+    """HapMap (markers as rows, 11 fixed columns, then one column per sample) as dosage of the
+    minor allele, -1 missing. Read in chunks with '##' metadata lines skipped."""
+    cols, skip = _hapmap_header(path)
+    samples = [s.strip() for s in cols[11:]]
+    xs, maps = [], []
+    for df in pd.read_csv(path, sep='	', skiprows=skip, dtype=str, chunksize=chunk, keep_default_na=False):
+        a1, a2 = _hapmap_alleles(df.iloc[:, 11:].to_numpy())
+        counts = np.stack([(a1 == k).sum(1) + (a2 == k).sum(1) for k in (1, 2, 3, 4)], 1)
+        major = (counts.argmax(1) + 1).astype(np.uint8)[:, None]
+        x = ((a1 != major).astype(np.int8) + (a2 != major).astype(np.int8))
+        x[a1 == 0] = -1
+        x[counts.sum(1) == 0] = -1
+        xs.append(x)
+        maps.append(pd.DataFrame({'snp': df.iloc[:, 0].astype(str), 'chr': df.iloc[:, 2], 'pos': df.iloc[:, 3]}))
+    x = np.concatenate(xs) if xs else np.zeros((0, len(samples)), np.int8)
+    snp_map = pd.concat(maps, ignore_index=True) if maps else pd.DataFrame(columns=['snp', 'chr', 'pos'])
+    return samples, list(snp_map.snp), x.T, snp_map

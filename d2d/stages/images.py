@@ -29,7 +29,8 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 
-from ..imaging import contact_sheet, largest_object, open_rgb, robust_z, subject_mask, survey
+from ..imaging import (contact_sheet, contrast_mask, contrast_polarity, largest_object, open_rgb, robust_z,
+                       subject_mask, survey)
 from ..project import write_json
 from .base import NOTES, Stage, array, boolean, integer, number, obj, string
 
@@ -269,6 +270,24 @@ class Images(Stage):
         edge_panels = float(ok.edge_panel.fillna(False).astype(bool).mean()) if 'edge_panel' in ok else 0.0
         single = float(ok.largest_share.median()) if 'largest_share' in ok else 1.0
         drift_fig = drift_figure(drift_rows, out / 'drift.png')
+        uneven = report_uneven(ok, major_bg)
+        detectors = detector_survey(index.set_index('image_id').loc[ok[clean].image_id].source_path) if uneven else None
+        if detectors and detectors['suggested'] == 'local_contrast':
+            # Images called blank on the 160 px survey thumbnail: thin subjects vanish there. Kept
+            # when local contrast finds a subject at render resolution.
+            src = index.set_index('image_id').source_path
+            for o in outliers:
+                if o['reason'].startswith('blank') and o['image_id'] in src.index:
+                    try:
+                        a = np.asarray(open_rgb(src[o['image_id']], 768), dtype=np.float32) / 255
+                        found = contrast_mask(a, detectors['polarity']).mean() > 5e-4
+                    except Exception:  # noqa: BLE001
+                        found = False
+                    if found:
+                        rest = o['reason'].split('; ', 1)[1] if '; ' in o['reason'] else ''
+                        o['reason'] = rest or 'thin subject (found by local contrast, not blank)'
+                        o['severe'] = any(k in rest for k in ('duplicate', 'identical', 'inverted', 'background'))
+                        reasons[o['image_id']] = o['reason']
 
         sample = ok.sample(min(24, len(ok)), random_state=0)
         sheets = {'typical': contact_sheet(index.set_index('image_id').loc[sample.image_id].source_path,
@@ -299,6 +318,7 @@ class Images(Stage):
             'colourfulness_median': float(ok.colourfulness.median()),
             'canvas_px_suggested': canvas,
             'canvas_px_main_object': canvas_main,
+            'subject_detectors': detectors,
             'objects': {'edge_panel_share': edge_panels, 'largest_object_share_median': single,
                         'detail': 'edge panels are extra objects along an image edge: legends, scale bars, '
                                   'label strips'},
@@ -355,6 +375,14 @@ class Images(Stage):
             'canvas_px': integer('Square of source pixels cut around each subject before resizing '
                                  'to 512 px (fixed_canvas).'),
             'center_on_subject': boolean(),
+            'subject_detector': string('How the subject is found for centring and cropping. background: pixels '
+                                       'unlike the background colour (plain backgrounds). local_contrast: pixels '
+                                       'darker or lighter than their own surroundings, with backdrop seams, '
+                                       'shadows and edge strips removed (uneven backdrops: a wall and floor, a '
+                                       'bench). report.subject_detectors compares them on a sample.',
+                                       enum=['background', 'local_contrast']),
+            'subject_polarity': string('local_contrast only: the subject is darker or brighter than its '
+                                       'backdrop.', enum=['dark', 'bright']),
             'invert': boolean('Invert intensities, e.g. X-rays or fluorescence on black, so the '
                               'background becomes light.'),
             'flatten_background': boolean('Replace everything outside the subject with plain white.'),
@@ -415,6 +443,10 @@ class Images(Stage):
                                         for r in flagged_drift) else ''
         intensity = 'per_image' if any(r['feature'] != 'size' for r in flagged_drift) else 'none'
         canvas = report.get('canvas_px_main_object') if keep == 'largest' else report['canvas_px_suggested']
+        det = report.get('subject_detectors') or {}
+        local = det.get('suggested') == 'local_contrast'
+        if local:
+            canvas = det.get('canvas_px') or canvas
         # A field of view (tissue section, cells, EM, a tray of plants) has no one subject on a
         # plain background: no object dominates, there is no legend panel, and content runs
         # off the edges. Centring on "the subject", flattening the background or inverting it
@@ -425,7 +457,8 @@ class Images(Stage):
         if field:
             return {
                 'placement': 'fixed_canvas', 'canvas_px': int(report['source_size_px']['width_median']),
-                'center_on_subject': False, 'invert': False, 'flatten_background': False,
+                'center_on_subject': False, 'subject_detector': 'background', 'subject_polarity': 'dark',
+                'invert': False, 'flatten_background': False,
                 'colour': 'grey' if report['colourfulness_median'] < 0.02 else 'rgb',
                 'augmentation': 'dihedral8', 'rescale_to_um_per_px': 0.0, 'keep_objects': 'all',
                 'normalise_scale_by': scale_by, 'normalise_intensity': 'none', 'exclude': exclude,
@@ -438,8 +471,12 @@ class Images(Stage):
             'placement': 'fixed_canvas',
             'canvas_px': int(canvas or report['source_size_px']['width_median']),
             'center_on_subject': True,
+            'subject_detector': 'local_contrast' if local else 'background',
+            'subject_polarity': det.get('polarity') or ('dark' if s.get('subject_darker_than_background', True) else 'bright'),
             'invert': bool(dark_bg and report['colourfulness_median'] < 0.03),
-            'flatten_background': report['background']['uniformity_median'] > 0.05,
+            # A thin subject found by local contrast keeps its own backdrop: whitening everything
+            # outside the mask would shave its edges.
+            'flatten_background': report['background']['uniformity_median'] > 0.05 and not local,
             'colour': 'grey' if report['colourfulness_median'] < 0.02 else 'rgb',
             'augmentation': 'hflip' if upright else 'dihedral8',
             'rescale_to_um_per_px': 0.0,
@@ -452,7 +489,8 @@ class Images(Stage):
                       f"{len(exclude)} flagged images excluded"
                       + (f'; subject size normalised per {scale_by} group' if scale_by else '')
                       + ('; intensities stretched per image' if intensity == 'per_image' else '')
-                      + ('; only the main object kept' if keep == 'largest' else '') + '.'),
+                      + ('; only the main object kept' if keep == 'largest' else '') + '.'
+                      + (f" {det.get('why', '')}" if local else '')),
         }
         # Check the preparation against the images themselves: prepare a few as decided and as
         # the whole frame, and compare how much image detail survives. Keeping only "the main
@@ -518,6 +556,8 @@ class Images(Stage):
                                  'placement': d['placement'], 'invert': d['invert'],
                                  'colour': d['colour'], 'augmentation': d['augmentation'],
                                  'keep_objects': d.get('keep_objects', 'all'),
+                                 'subject_detector': d.get('subject_detector', 'background'),
+                                 'subject_polarity': d.get('subject_polarity', 'dark'),
                                  'normalise_scale_by': d.get('normalise_scale_by', ''),
                                  'normalise_intensity': d.get('normalise_intensity', 'none'),
                                  'remove_overlay_colours': d.get('remove_overlay_colours') or []},
@@ -529,6 +569,119 @@ class Images(Stage):
                               if calib else ''),
                 'written': len(meta), 'excluded': len(excluded), 'larger_than_canvas': n_over,
                 'scale_groups': calib['groups'] if calib else None}
+
+
+def report_uneven(ok, major_bg):
+    """True when the backdrop is not one plain colour (mid-grey, or shaded border pixels): then
+    the local-contrast detector is compared with the background-colour one."""
+    return major_bg == 'mid' or float(ok.bg_uniformity.median()) > 0.03
+
+
+THIN_AT_512 = 2.5     # px: a subject's typical stroke below this at 512 px is barely visible
+DETECTOR_SAMPLE = 48
+
+
+def detector_survey(paths, n=DETECTOR_SAMPLE):
+    """Both subject detectors on a sample, at the resolution render uses: how often each finds
+    something, how often it spans most of the frame (it found the backdrop), the subject extent
+    in source pixels, and the local-contrast subject's stroke width. Suggests local_contrast
+    when the background-colour subject spans the frame or misses much of what local contrast
+    finds, and sizes the canvas from the chosen detector's extents."""
+    from scipy import ndimage
+    try:
+        from skimage.morphology import skeletonize
+    except ImportError:
+        skeletonize = None
+    paths = list(paths)
+    if not paths:
+        return None
+    rng = np.random.default_rng(0)
+    pick = [paths[i] for i in sorted(rng.choice(len(paths), min(n, len(paths)), replace=False))]
+    rows = []
+    for p in pick:
+        try:
+            with Image.open(p) as im0:
+                long_side = max(im0.size)
+            a = np.asarray(open_rgb(p, 768), dtype=np.float32) / 255
+        except Exception:  # noqa: BLE001
+            continue
+        f = long_side / max(a.shape[:2])
+        b8 = max(1, long_side // 8)
+        sb = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize(
+            (max(1, round(a.shape[1] * b8 / max(a.shape[:2]))), max(1, round(a.shape[0] * b8 / max(a.shape[:2]))))),
+            dtype=np.float32) / 255
+        mb = subject_mask(sb)
+        pol = contrast_polarity(a)
+        mc = contrast_mask(a, pol)
+        row = {'polarity': pol}
+        for name, m, scale in (('background', mb, long_side / max(sb.shape[:2])), ('local_contrast', mc, f)):
+            if not m.any():
+                row[name] = None
+                continue
+            ys, xs = np.nonzero(m)
+            hh, ww = ys.max() - ys.min() + 1, xs.max() - xs.min() + 1
+            row[name] = {'extent': float(max(hh, ww) * scale),
+                         'spans': bool(hh >= 0.9 * m.shape[0] or ww >= 0.9 * m.shape[1])}
+        if mc.any() and skeletonize is not None:
+            row['stroke'] = float(mc.sum() / max(skeletonize(mc).sum(), 1) * f)
+        if mb.any() and mc.any():
+            # Share of the local-contrast subject inside the background subject's box.
+            ys, xs = np.nonzero(mb)
+            box = np.zeros_like(mb)
+            box[ys.min():ys.max() + 1, xs.min():xs.max() + 1] = True
+            box = np.asarray(Image.fromarray(box).resize((mc.shape[1], mc.shape[0]), Image.NEAREST))
+            row['inside_background_box'] = float((mc & box).sum() / mc.sum())
+        rows.append(row)
+    if not rows:
+        return None
+
+    def summary(name):
+        found = [r[name] for r in rows if r.get(name)]
+        ext = np.array([v['extent'] for v in found]) if found else np.zeros(0)
+        return {'found_share': round(len(found) / len(rows), 3),
+                'spans_frame_share': round(float(np.mean([v['spans'] for v in found])) if found else 0.0, 3),
+                'extent_px_median': round(float(np.median(ext)), 1) if len(ext) else None,
+                '_extents': ext}
+
+    bg, lc = summary('background'), summary('local_contrast')
+    inside = [r['inside_background_box'] for r in rows if 'inside_background_box' in r]
+    missed = float(np.median([1 - v for v in inside])) if inside else 0.0
+    polarity = 'dark' if sum(r['polarity'] == 'dark' for r in rows) >= len(rows) / 2 else 'bright'
+    # Inflated: the two agree on a typical image, but on some the background-colour subject is
+    # far bigger (it took in a frame edge, a seam or a shadow), which sets too big a canvas.
+    ratio = np.array([r['background']['extent'] / r['local_contrast']['extent'] for r in rows
+                      if r.get('background') and r.get('local_contrast')])
+    agree = bool(len(ratio) and 0.8 <= np.median(ratio) <= 1.25)
+    inflated = float((ratio > 1.3).mean()) if len(ratio) else 0.0
+    use = (lc['found_share'] >= 0.9 and lc['spans_frame_share'] < 0.05
+           and (bg['spans_frame_share'] > 0.1 or missed > 0.25 or bg['found_share'] < 0.8
+                or (agree and inflated > 0.1)))
+    ext = (lc if use else bg)['_extents']
+    stroke = float(np.nanmedian([r['stroke'] for r in rows if 'stroke' in r])) if any('stroke' in r for r in rows) else None
+
+    def canvas_at(q):
+        return int(math.ceil(np.percentile(ext, q) * 1.08 / 16) * 16) if len(ext) else 0
+    canvas = canvas_at(99.5)
+    thin = bool(use and stroke and canvas and stroke * 512 / canvas < THIN_AT_512)
+    if thin:
+        # Thin subjects: a tighter canvas (the 97th percentile) keeps them visible at 512 px;
+        # the few larger subjects are fitted at their own scale and listed as not fitting.
+        canvas = canvas_at(97)
+    why = ''
+    if use:
+        why = (f"Subjects found by local contrast: on a {len(rows)}-image sample the background-colour detector "
+               f"spanned the frame in {bg['spans_frame_share']:.0%}, took in more than the subject (1.3x its extent "
+               f"or more) in {inflated:.0%}, and left {missed:.0%} of the subject outside its box; canvas {canvas} "
+               f"px from the local-contrast extents"
+               + (f' (97th percentile: strokes are {stroke * 512 / canvas:.1f} px at 512)' if thin else '') + '.')
+    for v in (bg, lc):
+        v.pop('_extents')
+    return {'sample': len(rows), 'background': bg, 'local_contrast': lc, 'polarity': polarity,
+            'missed_by_background_box': round(missed, 3), 'background_inflated_share': round(inflated, 3),
+            'stroke_px_source': None if stroke is None else round(stroke, 2),
+            'stroke_px_at_512': None if not (stroke and canvas) else round(stroke * 512 / canvas, 2),
+            'thin': thin, 'canvas_px': canvas if use else None,
+            'suggested': 'local_contrast' if use else 'background', 'why': why}
 
 
 def _workers(index):
@@ -567,7 +720,8 @@ def whole_frame(report, exclude=(), scale_by=''):
     """Preparation that keeps the whole frame as it is: no centring, flattening, inversion or
     main-object step (for fields of view, and when preparation erased referenced structures)."""
     return {'placement': 'fixed_canvas', 'canvas_px': int(report['source_size_px']['width_median']),
-            'center_on_subject': False, 'invert': False, 'flatten_background': False,
+            'center_on_subject': False, 'subject_detector': 'background', 'subject_polarity': 'dark',
+            'invert': False, 'flatten_background': False,
             'colour': 'grey' if report['colourfulness_median'] < 0.02 else 'rgb',
             'augmentation': 'dihedral8', 'rescale_to_um_per_px': 0.0, 'keep_objects': 'all',
             'normalise_scale_by': scale_by, 'normalise_intensity': 'none', 'exclude': list(exclude),
@@ -583,15 +737,22 @@ def _content_share(src, d):
     a = np.asarray(open_rgb(src), dtype=np.float32) / 255
     small = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize(
         (max(1, a.shape[1] // 8), max(1, a.shape[0] // 8))), dtype=np.float32) / 255
-    m_all = subject_mask(small)
-    if not m_all.any():
-        return None
-    lab, _, panels = objects(m_all)
-    content = m_all & ~np.isin(lab, panels)
-    if content.sum() < 20:
-        return None
-    largest = d.get('keep_objects') == 'largest'
-    m = largest_object(m_all) if largest else m_all
+    if d.get('subject_detector') == 'local_contrast':
+        # The content is what the detector calls the subject; backdrop seams are not content.
+        m_all = contrast_mask(small, d.get('subject_polarity', 'dark'))
+        if m_all.sum() < 20:
+            return None
+        content, largest, m = m_all, False, m_all
+    else:
+        m_all = subject_mask(small)
+        if not m_all.any():
+            return None
+        lab, _, panels = objects(m_all)
+        content = m_all & ~np.isin(lab, panels)
+        if content.sum() < 20:
+            return None
+        largest = d.get('keep_objects') == 'largest'
+        m = largest_object(m_all) if largest else m_all
     h, w = small.shape[:2]
     window = np.ones_like(m_all)
     if m.any() and d['center_on_subject']:
@@ -693,6 +854,7 @@ def render(src, d, px_um, factor, label=None, erase=True):
     """The prepared 512 px image and whether its subject fit the canvas. Given a label image
     the size of the source (a tissue or instance mask), also returns that label carried
     through the same rescale, crop and resize, nearest neighbour, so it lines up exactly."""
+    from scipy import ndimage
     im = remove_overlays(open_rgb(src), d.get('remove_overlay_colours') or [])
     f = factor
     if d['rescale_to_um_per_px'] and px_um:
@@ -704,17 +866,22 @@ def render(src, d, px_um, factor, label=None, erase=True):
     a = np.asarray(im, dtype=np.float32) / 255
     if d['invert']:
         a = 1 - a
+    local = d.get('subject_detector') == 'local_contrast'
+    # The subject is found on a shrunk copy: 1/8 for the background-colour detector; for local
+    # contrast about 768 px on the long side, so thin branches survive the shrinking.
+    s = max(1, max(a.shape[:2]) // 768) if local else 8
     small = np.asarray(Image.fromarray((a * 255).astype(np.uint8)).resize(
-        (max(1, a.shape[1] // 8), max(1, a.shape[0] // 8))), dtype=np.float32) / 255
-    m = subject_mask(small)
-    largest = d.get('keep_objects') == 'largest'
+        (max(1, a.shape[1] // s), max(1, a.shape[0] // s))), dtype=np.float32) / 255
+    m = contrast_mask(small, d.get('subject_polarity', 'dark')) if local else subject_mask(small)
+    largest = d.get('keep_objects') == 'largest' and not local
     if largest and m.any():
         m = largest_object(m)
     bg = np.array([1.0, 1.0, 1.0]) if d['flatten_background'] else np.median(
         np.concatenate([a[:4].reshape(-1, 3), a[-4:].reshape(-1, 3)]), axis=0)
     full = None
     if m.any() and (d['flatten_background'] or largest or d.get('normalise_intensity') == 'per_image'):
-        full = np.asarray(Image.fromarray(m.astype(np.uint8) * 255).resize(
+        mm = ndimage.binary_dilation(m, iterations=2) if local else m     # keep a thin subject's edges
+        full = np.asarray(Image.fromarray(mm.astype(np.uint8) * 255).resize(
             (a.shape[1], a.shape[0]), Image.NEAREST)) > 0
     if full is not None and d.get('normalise_intensity') == 'per_image' and full.sum() > 100:
         # Stretch between the subject's own 1st and 99.7th percentiles; the background,
@@ -728,8 +895,9 @@ def render(src, d, px_um, factor, label=None, erase=True):
     h, w = a.shape[:2]
     if m.any() and d['center_on_subject']:
         ys, xs = np.nonzero(m)
-        cy, cx = (ys.min() + ys.max() + 1) * 4, (xs.min() + xs.max() + 1) * 4
-        extent = max(ys.max() - ys.min() + 1, xs.max() - xs.min() + 1) * 8
+        fy, fx = h / m.shape[0], w / m.shape[1]
+        cy, cx = int((ys.min() + ys.max() + 1) * fy / 2), int((xs.min() + xs.max() + 1) * fx / 2)
+        extent = int(max((ys.max() - ys.min() + 1) * fy, (xs.max() - xs.min() + 1) * fx))
     else:
         cy, cx, extent = h // 2, w // 2, max(h, w)
     if d['placement'] == 'fixed_canvas':
@@ -739,11 +907,17 @@ def render(src, d, px_um, factor, label=None, erase=True):
             side = int(extent * 1.05)       # never cut the subject; this image's scale differs
     else:
         side, fits = int(extent * 1.08), True
-    canvas = np.ones((side, side, 3), dtype=np.float32) * bg
     y0, x0 = cy - side // 2, cx - side // 2
     sy0, sx0 = max(0, y0), max(0, x0)
     sy1, sx1 = min(h, y0 + side), min(w, x0 + side)
-    canvas[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = a[sy0:sy1, sx0:sx1]
+    if local and not d['flatten_background']:
+        # An uneven backdrop is continued from the image's own edge, not padded with one colour
+        # (which drew grey or black bars beside the subject).
+        canvas = np.pad(a[sy0:sy1, sx0:sx1], ((sy0 - y0, y0 + side - sy1), (sx0 - x0, x0 + side - sx1), (0, 0)),
+                        mode='edge')
+    else:
+        canvas = np.ones((side, side, 3), dtype=np.float32) * bg
+        canvas[sy0 - y0:sy1 - y0, sx0 - x0:sx1 - x0] = a[sy0:sy1, sx0:sx1]
     out = Image.fromarray((np.clip(canvas, 0, 1) * 255).round().astype(np.uint8)).resize(
         (TARGET, TARGET), Image.LANCZOS)
     if d['colour'] == 'grey':

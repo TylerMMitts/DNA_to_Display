@@ -4,8 +4,12 @@
 # every trait here is computed by code from the 512 px training-format image
 # (subject on a light background). A recipe says which measurements to make:
 #
+#   subject     subject_method 'background' (pixels unlike the background colour) or
+#               'local_contrast' (darker or brighter than their own surroundings, for uneven
+#               backdrops; imaging.contrast_mask), subject_polarity 'dark' or 'bright'
 #   shape       area, equivalent diameter, major and minor axis, eccentricity,
-#               solidity, perimeter of the subject
+#               solidity, perimeter of the subject; for a subject in many pieces also
+#               depth, width, convex area, total (skeleton) length and tips
 #   intensity   mean grey, its spread, mean R/G/B and texture (mean |Laplacian|)
 #               inside the subject
 #   inner       a region inside the subject found by Otsu's threshold (darker or
@@ -43,12 +47,17 @@ def _grey(a):
     return a @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
 
 
-def subject(a, tol, parts='largest'):
+def subject(a, tol, parts='largest', method='background', polarity='dark'):
     """The subject: pixels that differ from the background, largest component, holes
     filled. The background is read from the image border: on a light one (X-rays, scans)
     the subject is what is darker; on a dark one (fluorescence, laser ablation tomography)
     what is brighter. parts='all': a subject in many thin pieces (a branched root system):
-    every piece but specks, unopened (opening erases one-pixel roots), holes kept."""
+    every piece but specks, unopened (opening erases one-pixel roots), holes kept.
+    method='local_contrast': pixels darker (or brighter) than their own surroundings, for a
+    subject on an uneven backdrop (imaging.contrast_mask); parts does not apply."""
+    if method == 'local_contrast':
+        from .imaging import contrast_mask
+        return contrast_mask(a, polarity)
     border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
     bg = np.median(border, axis=0)
     if bg.mean() < 0.5:
@@ -108,7 +117,11 @@ def _network(m):
         pass
     try:
         from skimage.morphology import skeletonize
-        out['total_length_px'] = float(skeletonize(m).sum())
+        sk = skeletonize(m)
+        out['total_length_px'] = float(sk.sum())
+        # Tips: skeleton pixels with one neighbour (branch and root ends).
+        nb = ndimage.convolve(sk.astype(np.uint8), np.ones((3, 3), np.uint8), mode='constant')
+        out['tips'] = float(((nb == 2) & sk).sum())
     except ImportError:
         pass
     return out
@@ -150,7 +163,10 @@ def measure_array(a, recipe=DEFAULT_RECIPE, return_masks=False):
     """Traits of one image (float RGB 0-1, light background)."""
     out, masks = {}, {}
     parts = recipe.get('subject_parts', 'largest')
-    m = subject(a, recipe.get('subject_tolerance', 0.06), parts)
+    method = recipe.get('subject_method', 'background')
+    m = subject(a, recipe.get('subject_tolerance', 0.06), parts, method, recipe.get('subject_polarity', 'dark'))
+    if method == 'local_contrast':
+        parts = 'all'          # a branched subject: extent, hull, length and tips as well
     masks['subject'] = m
     g = _grey(a)
     if recipe.get('shape', True):

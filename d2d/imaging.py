@@ -114,6 +114,110 @@ def subject_mask(a, background=None, tol=0.12):
     return clean
 
 
+def _runs(m, length, axis):
+    """Pixels of m that lie on a straight run of at least `length` pixels along axis
+    (a binary opening with a line, done with two box filters, so it is fast for long lines)."""
+    from scipy import ndimage
+    if length < 2 or m.shape[axis] < length:
+        return np.zeros_like(m)
+    full = ndimage.uniform_filter1d(m.astype(np.float32), length, axis=axis, mode='constant') > 1 - 1e-4
+    return ndimage.uniform_filter1d(full.astype(np.float32), length, axis=axis, mode='constant') > 1e-4
+
+
+def _backdrop(g, q, window):
+    """Local q-th percentile of a grey image over `window` of its side, computed on a copy
+    shrunk so the window is 9 px, and returned at full size."""
+    from scipy import ndimage
+    h, w = g.shape
+    f = max(1, int(round(window * min(h, w))) // 9)
+    small = np.asarray(Image.fromarray(g).resize((max(1, w // f), max(1, h // f)), Image.BOX), np.float32)
+    bg = ndimage.percentile_filter(small, q, size=9, mode='nearest')
+    return np.asarray(Image.fromarray(bg).resize((w, h), Image.BILINEAR), np.float32)
+
+
+def contrast_polarity(g, window=0.08, t=0.08):
+    """'dark' when the structures standing out from a local median backdrop are mostly darker
+    than it (a tassel on a wall, an X-ray), 'bright' when mostly lighter (roots on black). The
+    border brightness alone misleads on a mid-grey backdrop."""
+    if g.ndim == 3:
+        g = g @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    d = g.astype(np.float32) - _backdrop(g.astype(np.float32), 50, window)
+    return 'dark' if float(np.clip(-d - t, 0, None).sum()) >= float(np.clip(d - t, 0, None).sum()) else 'bright'
+
+
+def contrast_mask(a, polarity='auto', window=0.08, contrast=None):
+    """The subject as everything darker (or lighter) than its own surroundings, for subjects on
+    an uneven backdrop (a wall and floor, a shaded bench, a gradient) where one background
+    colour does not exist. The backdrop is a local percentile over `window` of the image side,
+    so thin structures (branches, roots, hyphae) stand out however the backdrop shades; a
+    structure counts when part of it is strongly darker (hysteresis), so soft shadows and
+    faint seams drop out.
+
+    Backdrop features are then removed: long straight horizontal or vertical lines that are
+    thin across (a wall-floor seam, a skirting board, a bench edge), and strips along a side
+    (bars from padding or a frame). Of what is left the subject is the piece with the most
+    strongly contrasting pixels, plus the pieces lying mostly within its box (branches split
+    off by a one-pixel gap). polarity: 'dark' or 'bright' subject, or 'auto' (see
+    contrast_polarity). Works at any resolution: sizes scale with the image."""
+    from scipy import ndimage
+    g = a @ np.array([0.299, 0.587, 0.114], dtype=np.float32) if a.ndim == 3 else a.astype(np.float32)
+    h, w = g.shape
+    side = min(h, w)
+    if polarity == 'auto':
+        polarity = contrast_polarity(g)
+    # The backdrop: the 75th percentile for a dark subject (25th for a bright one), which
+    # ignores thin structures covering under a quarter of the window and, unlike a closing,
+    # is not lifted by noise.
+    bg = _backdrop(g, 75 if polarity == 'dark' else 25, window)
+    gs = ndimage.gaussian_filter(g, 0.7)
+    diff = (bg - gs) if polarity == 'dark' else (gs - bg)
+    # Hysteresis: a structure counts only if part of it is strongly darker than its backdrop,
+    # and it then grows into weaker pixels around that. A soft shadow on the wall and a
+    # wall-floor seam are only weakly darker, so they have no strong core and drop out.
+    med = float(np.median(diff))
+    mad = float(np.median(np.abs(diff - med))) or 1e-3
+    lo = max(0.05, med + 6 * mad) if contrast is None else contrast
+    above = diff[diff > lo]
+    hi = max(2.5 * lo, otsu(above)) if above.size > 50 else 2.5 * lo
+    from skimage.filters import apply_hysteresis_threshold
+    m = apply_hysteresis_threshold(diff, max(lo, 0.4 * hi), hi)
+    # Backdrop lines: a straight run across an eighth of the image that is thin across.
+    thick = max(3, int(round(0.025 * side)))
+    for axis, span in ((1, w), (0, h)):
+        lines = _runs(m, max(8, int(0.12 * span)), axis)
+        if lines.any():
+            across = _runs(m, thick, 1 - axis)
+            m &= ~(lines & ~across)
+    lab, n = ndimage.label(m, structure=np.ones((3, 3)))
+    if n == 0:
+        return m
+    sizes = ndimage.sum(m, lab, range(1, n + 1))
+    keep = sizes >= max(6, 2e-5 * m.size)
+    for i, (ys, xs) in enumerate(ndimage.find_objects(lab)):
+        tall, wide = ys.stop - ys.start, xs.stop - xs.start
+        at_side = xs.start == 0 or xs.stop == w or ys.start == 0 or ys.stop == h
+        strip = (tall > 0.5 * h and wide < 0.1 * w) or (wide > 0.5 * w and tall < 0.1 * h)
+        if at_side and strip:
+            keep[i] = False
+    if not keep.any():
+        return np.zeros_like(m)
+    # The subject is the piece with the most strongly contrasting pixels, not the largest: a
+    # soft shadow can outgrow the thin structure that casts it.
+    strong = ndimage.sum(diff > hi, lab, range(1, n + 1))
+    main = int(np.argmax(np.where(keep, strong + sizes * 1e-6, -1))) + 1
+    ys, xs = ndimage.find_objects(lab)[main - 1]
+    my, mx = 0.1 * (ys.stop - ys.start) + 2, 0.1 * (xs.stop - xs.start) + 2
+    box = np.zeros_like(m)
+    box[max(0, int(ys.start - my)):int(ys.stop + my), max(0, int(xs.start - mx)):int(xs.stop + mx)] = True
+    inside = ndimage.sum(box, lab, range(1, n + 1)) / np.maximum(sizes, 1)
+    # Flat side pieces (a stretch of seam beside the subject's base) are not branches.
+    flat = np.array([(ys.stop - ys.start) <= max(2, 0.02 * h) and (xs.stop - xs.start) >= 4 * (ys.stop - ys.start)
+                     for ys, xs in ndimage.find_objects(lab)])
+    flat[main - 1] = False
+    chosen = np.flatnonzero(keep & (inside >= 0.7) & ~flat) + 1
+    return np.isin(lab, chosen)
+
+
 def survey_one(path):
     """Cheap statistics of one image, on a thumbnail. Never raises."""
     path = Path(path)

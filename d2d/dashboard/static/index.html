@@ -137,6 +137,7 @@ td.bar { min-width: 120px; }
 /* figures, images */
 .figs { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
 .figs figure { margin: 0; }
+.trait-ex { margin: 12px 0 0; } .trait-ex figcaption { margin-bottom: 4px; }
 .figs img, .grid img, img.fig { width: 100%; border: 1px solid var(--line); background: #fff; display: block; border-radius: 2px; }
 .figs figcaption { font: 11px var(--f-mono); color: var(--muted); margin-top: 4px; }
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
@@ -592,6 +593,22 @@ function agreeCell(a) {
   const r = a.trait_r, cls = r >= 0.9 ? 'ok' : r >= 0.7 ? 'warn' : 'fail';
   return `<span class="chip ${cls}">r ${fmt(r, 2)}</span> ${esc(a.trait)}${a.trait_error_pct != null ? ` · ${fmt(a.trait_error_pct, 0)}% off` : ''}`;
 }
+function traitExamplesCard(tx) {
+  if (!tx) return '';
+  const items = tx.items || [];
+  const btn = tx.running ? '<button disabled>Making examples…</button>'
+    : `<button ${tx.can_build ? '' : 'disabled'} onclick="buildTraitExamples()">${items.length ? 'Remake' : 'Make examples'}</button>`;
+  return `<div class="card" style="margin-top:12px"><div class="card-head"><h3>Trait examples <span class="sub">each trait's measured region, on images from its lowest to its highest value</span></h3>
+      <div class="actions">${btn}</div></div>
+    <div class="hint">Check that every trait measures what its name says: the drawn region should be the structure, and the images should look larger, longer or darker as the value rises. Where the dataset has its own measurement, it is shown after the bar.</div>
+    ${items.length ? items.map(it => `<figure class="trait-ex"><figcaption><b>${esc(it.label)}</b> <span class="k">${esc(it.measured_name)} · ${esc(it.drawing)}${it.imported_match ? ` · vs ${esc(it.imported_match)}` : ''}</span></figcaption>
+      <a href="${it.url}" target="_blank"><img loading="lazy" src="${it.url}?t=${Date.now() >> 14}" alt="${esc(it.label)}" style="width:100%;height:auto"></a></figure>`).join('')
+      : `<div class="empty">${tx.running ? 'Making the example sheets…' : 'No example sheets yet.'}</div>`}</div>`;
+}
+async function buildTraitExamples() {
+  try { await post(`/api/ds/${ds}/trait-examples`); } catch (e) { alert(e.message); }
+  render();
+}
 function maskCard(mk) {
   if (!mk) return '';
   const res = mk.result || {}, v = res.verdicts || {};
@@ -881,6 +898,8 @@ async function pageData(m) {
   try { if (tr.decision) mk = await api(`/api/ds/${ds}/masks`); } catch (e) {}
   let zk = null;
   try { if (tr.decision) zk = await api(`/api/ds/${ds}/zoo`); } catch (e) {}
+  let tx = null;
+  try { if (tr.decision) tx = await api(`/api/ds/${ds}/trait-examples`); } catch (e) {}
   const r = im.report || {};
   const traits = (tr.decision && tr.decision.traits) || [];
   const cands = (tr.report && tr.report.candidates) || [];
@@ -899,6 +918,7 @@ async function pageData(m) {
       ${table('drift', r.drift, [['grouping', 'Grouping'], ['label', 'Feature'], ['groups', 'Groups', 'num'], ['images', 'Images', 'num'], ['eta2', 'Between-group share', 'pct'], ['eta2', '', 'bar'], ['median_ratio', 'Max / min median', 'num', 2], ['flagged', 'Flagged']])}</div></div>` : ''}
     <div class="card" style="margin-top:12px"><div class="card-head"><h3>Traits scored</h3><div class="actions">${traits.length ? csvBtn('traits_scored') : ''}</div></div><div style="margin-top:10px">
     ${traits.length ? table('traits_scored', traits, [['label', 'Trait'], ['measured_name', 'Measured as'], ['unit', 'Unit'], ['imported_match', 'Imported match']]) : '<div class="empty">Run the traits stage.</div>'}</div></div>
+    ${traitExamplesCard(tx)}
     ${maskCard(mk)}
     ${zooCard(zk)}
     ${cands.length ? `<div class="card"><div class="card-head"><h3>All candidate measurements</h3><div class="actions">${csvBtn('candidates')}</div></div><div style="margin-top:10px">${table('candidates', cands, [['trait', 'Measurement'], ['cv', 'CV', 'num', 2], ['between_line_share', 'Between-line share', 'num', 2], ['best_match', 'Best imported match'], ['r_with_best_match', 'r', 'r']])}</div></div>` : ''}`;

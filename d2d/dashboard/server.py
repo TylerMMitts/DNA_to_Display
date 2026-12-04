@@ -410,6 +410,30 @@ def masks_score(name: str):
         raise HTTPException(409, str(e))
 
 
+# --- trait examples: each measured trait's region drawn on images across its range ------------
+
+@app.get('/api/ds/{name}/trait-examples')
+def trait_examples_list(name: str):
+    ds = _ds(name)
+    p = ds.results_dir / 'traits' / 'examples' / 'index.json'
+    items = read_json(p) or []
+    for it in items:
+        it['url'] = _url(ds.results_dir / it['path'])
+    running = any(n == name and k == 'trait-examples' and t.is_alive() for (n, k), t in _jobs.items())
+    return {'items': items, 'running': running,
+            'can_build': bool((ds.config().get('traits') or {}).get('traits'))}
+
+
+@app.post('/api/ds/{name}/trait-examples')
+def trait_examples_build(name: str):
+    from ..trait_examples import build
+    ds = _ds(name)
+    if not (ds.config().get('traits') or {}).get('traits'):
+        raise HTTPException(409, 'apply the traits stage first')
+    _background(ds, 'trait-examples', build, ds, log=lambda msg: None)
+    return {'started': 'trait-examples'}
+
+
 # --- segmentation zoo: which model segments each structure best ---------------------------
 
 @app.get('/api/ds/{name}/zoo')

@@ -146,6 +146,15 @@ def cmd_dashboard(a):
     serve(a.host, a.port)
 
 
+def cmd_trait_examples(a):
+    from .project import Dataset
+    from .trait_examples import build
+    ds = Dataset(a.name)
+    print(f'{a.name}: one example sheet per trait')
+    index = build(ds)
+    print(f"wrote {len(index)} sheets to {ds.results_dir / 'traits' / 'examples'}")
+
+
 def cmd_demo(a):
     from .demo import make_demo
     folder = make_demo()
@@ -186,5 +195,7 @@ def main(argv=None):
     s = sub.add_parser('dashboard'); s.add_argument('--port', type=int, default=8765)
     s.add_argument('--host', default='127.0.0.1'); s.set_defaults(fn=cmd_dashboard)
     s = sub.add_parser('demo'); s.add_argument('--name', default='demo'); s.set_defaults(fn=cmd_demo)
+    s = sub.add_parser('trait-examples', help='one sheet per measured trait: its region drawn on examples')
+    s.add_argument('name'); s.set_defaults(fn=cmd_trait_examples)
     a = p.parse_args(argv)
     a.fn(a)

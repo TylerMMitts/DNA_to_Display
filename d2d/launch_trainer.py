@@ -406,8 +406,9 @@ def run_finished(ds, size, extra):
     after the stop rule would already have ended it: training it again would not help."""
     env = {**((ds.config().get('training') or {}).get('env') or {}), **extra}
     enc = str(env.get('WIDIV_SNP_ENCODING') or 'pca').replace('qtl_only', 'qtlonly')
+    ld = bool(env.get('WIDIV_WINDOW_LD_R2'))
     for p in (ROOT / 'results' / 'training').glob(f'diffusion_{ds.name}_{size}_*'):
-        if encoding_of(p.name) != enc:
+        if encoding_of(p.name) != enc or ('_ldwindows' in p.name) != ld:    # LD-block windows are their own run
             continue
         if (p / 'run_summary.json').exists():
             return True

@@ -186,8 +186,19 @@ def import_results(ds, zip_path):
     """Unpack d2d_results_<dataset>.zip into the workspace. Only this dataset's run
     folders under results/training/ and models/ are taken; anything else is refused."""
     taken, refused = 0, []
+    from .launch_trainer import images_version, version_stamp
     with zipfile.ZipFile(zip_path) as z:
+        # Runs trained on other training images than the current ones (the images stage was
+        # redone since) would be scored against images they never saw: refused.
+        stamp = next((i for i in z.infolist() if i.filename.replace(chr(92), '/').endswith(version_stamp(ds).name)), None)
+        theirs = z.read(stamp).decode('utf-8').strip() if stamp else None
+        cur = images_version(ds)
+        if cur and theirs != cur:
+            raise ValueError('these runs were trained on earlier training images: the images stage has been redone '
+                             'since, so train again with the new export (python -m d2d.train ' + ds.name + ')')
         for info in z.infolist():
+            if stamp is not None and info.filename == stamp.filename:
+                continue
             if info.is_dir():
                 continue
             parts = PurePosixPath(info.filename.replace('\\', '/')).parts

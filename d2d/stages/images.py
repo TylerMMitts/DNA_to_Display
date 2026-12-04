@@ -562,6 +562,15 @@ class Images(Stage):
                                  'normalise_intensity': d.get('normalise_intensity', 'none'),
                                  'remove_overlay_colours': d.get('remove_overlay_colours') or []},
                          pipeline={'upright': d['augmentation'] != 'dihedral8', 'image_size': TARGET})
+        # A version of these training images: runs trained on other images are retired.
+        import hashlib
+        import json as _json
+        sig = _json.dumps({k: v for k, v in d.items() if k not in ('notes', 'exclude')}, sort_keys=True, default=str)
+        sig += f"|{len(meta)}|{sum((out_dir / f).stat().st_size for f in meta.scaled_filename)}"
+        version = hashlib.sha1(sig.encode()).hexdigest()[:10]
+        ds.update_config(images={**(ds.config().get('images') or {}), 'version': version})
+        from ..launch_trainer import retire_stale_runs
+        retire_stale_runs(ds, log=lambda msg: ds.log('images', msg.replace('d2d: ', '')))
         n_over = int((~meta.fits_canvas).sum())
         return {'summary': f'{len(meta)} training images written, {len(excluded)} excluded'
                            + (f', {n_over} subjects larger than the canvas' if n_over else '')

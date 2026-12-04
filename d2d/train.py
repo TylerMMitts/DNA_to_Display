@@ -18,7 +18,7 @@ import sys
 import zipfile
 
 from . import system
-from .launch_trainer import litevae_finished, planned_runs, run_finished
+from .launch_trainer import litevae_finished, planned_runs, retire_stale_runs, run_finished, version_stamp
 from .project import PROJECT_ROOT, ROOT, Dataset
 
 
@@ -118,6 +118,8 @@ def pack(ds):
         files += checkpoints_to_pack(mdir)
     if not files:
         raise SystemExit('nothing to pack yet: no training runs for this dataset')
+    if version_stamp(ds).exists():      # which training images these runs were trained on
+        files.append(version_stamp(ds))
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as z:
         for p in files:
             z.write(p, 'workspace/' + p.relative_to(ROOT).as_posix())
@@ -151,6 +153,7 @@ def main(argv=None):
     if what == 'dry-run':
         step({**env, 'DIFFUSION_SIZE': sizes[0]}, 'd2d.launch_trainer', name, 'both', '--dry-run')
         return
+    retire_stale_runs(ds)
     if what in ('all', 'litevae'):
         if litevae_finished(ds):
             print('\nLiteVAE already finished; skipping it')

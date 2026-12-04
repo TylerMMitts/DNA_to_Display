@@ -333,6 +333,8 @@ def run(name, which, dry=None):
     ds = Dataset(name)
     if not ds.config_path.exists():
         raise SystemExit(f'no d2d dataset {name!r} in {ROOT}')
+    if dry is None:
+        retire_stale_runs(ds)
     path = TRAINERS[which]
     source = path.read_text(encoding='utf-8')
     for pattern, repl in PATCHES[which] + (DRY_PATCHES[which] if dry is not None else []):
@@ -420,6 +422,60 @@ def run_finished(ds, size, extra):
     return False
 
 
+# --- which training images a run was trained on ----------------------------------------------
+# Runs are named after the dataset and the model settings, not after the training images, so
+# when the images stage is redone (new 512 px images) the old LiteVAE, diffusion runs and latent
+# cache would still look finished and be reused. The images stage records a version of the images
+# it wrote (config images.version); training records the version it trained on next to the runs
+# (results/training/d2d_<dataset>_images_version.txt). When they differ, everything trained on
+# the earlier images is moved to results/retired/ (never deleted) and training starts afresh.
+
+def images_version(ds):
+    return (ds.config().get('images') or {}).get('version')
+
+
+def version_stamp(ds):
+    return ROOT / 'results' / 'training' / f'd2d_{ds.name}_images_version.txt'
+
+
+def trained_version(ds):
+    p = version_stamp(ds)
+    return p.read_text(encoding='utf-8').strip() if p.exists() else None
+
+
+def retire_stale_runs(ds, log=print):
+    """Move this dataset's runs and latent cache aside when they were trained on other images
+    than the current ones. Returns the moved paths (relative to the workspace)."""
+    import time
+    cur = images_version(ds)
+    if not cur or trained_version(ds) == cur:
+        return []
+    from .train import run_dirs
+    old = trained_version(ds) or 'earlier'
+    paths = run_dirs(ROOT / 'models', ds.name) + run_dirs(ROOT / 'results' / 'training', ds.name)
+    cache = ROOT / 'results' / 'cache' / f'{ds.name}_latents'
+    if cache.exists():
+        paths.append(cache)
+    dest = ROOT / 'results' / 'retired' / f'{ds.name}_images_{old}'
+    moved = []
+    for p in paths:
+        target = dest / p.relative_to(ROOT)
+        if target.exists():
+            target = target.with_name(f'{target.name}_{int(time.time())}')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            p.rename(target)
+        except FileNotFoundError:      # another job moved it first
+            continue
+        moved.append(p.relative_to(ROOT).as_posix())
+    if moved:
+        log(f'd2d: the training images of {ds.name} changed; {len(moved)} runs and caches trained on the '
+            f'earlier images were moved to {dest} and will be trained again')
+    version_stamp(ds).parent.mkdir(parents=True, exist_ok=True)
+    version_stamp(ds).write_text(cur, encoding='utf-8')
+    return moved
+
+
 def litevae_finished(ds):
     """The LiteVAE is finished when its _best.pt exists and its history either reached the
     planned epochs or meets the early-stop rule (it stops itself without a final checkpoint)."""
@@ -442,6 +498,7 @@ def train_planned(name, which):
     ds = Dataset(name)
     if not ds.config_path.exists():
         raise SystemExit(f'no d2d dataset {name!r} in {ROOT}')
+    retire_stale_runs(ds)
     runs = planned_runs(ds)
 
     def label(size, extra):

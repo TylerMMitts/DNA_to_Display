@@ -382,7 +382,29 @@ def masks_status(name: str):
     st['images'] = [{**s, 'url': _url(ds.scaled_dir() / s['scaled_filename']),
                      'annotated': (mask_check.ann_dir(ds) / f"{s['image_id']}.json").exists()}
                     for s in mask_check.sample(ds)]
+    from .. import sam_click
+    st['sam'] = sam_click.available()
     return _clean(st)
+
+
+@app.post('/api/ds/{name}/masks/{image_id}/sam')
+def masks_sam(name: str, image_id: str, body: dict = Body(...)):
+    """Click-to-segment for the annotation tool: SAM 2.1's mask for the clicked points and/or
+    dragged box, as polygons in the 512 px image's pixels."""
+    from .. import mask_check, sam_click
+    ds = _ds(name)
+    iid = _safe_name(image_id)
+    s = next((s for s in mask_check.sample(ds) if s['image_id'] == iid), None)
+    if s is None:
+        raise HTTPException(400, 'not one of the images to annotate')
+    if not sam_click.available():
+        raise HTTPException(409, 'SAM 2.1 is not installed (models/segmentation_zoo/sam2.1_b.pt)')
+    box = body.get('box')
+    try:
+        return sam_click.segment(ds.scaled_dir() / s['scaled_filename'], body.get('points') or [],
+                                 body.get('labels') or [], box if box and len(box) == 4 else None)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get('/api/ds/{name}/masks/{image_id}')

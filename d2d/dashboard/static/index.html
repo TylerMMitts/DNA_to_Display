@@ -666,7 +666,8 @@ async function pageAnnotate(m) {
     if (mk.structures.inner) tools.push(['inner', 'Inner region', 'poly', '#6b93f0']);
     (mk.structures.blobs || []).forEach((b, i) => tools.push([b.name, `${b.name.replace(/_/g, ' ')} (${b.polarity}, ${b.min_area_px}-${b.max_area_px} px)`, 'point', BLOB_COLOURS[i % BLOB_COLOURS.length]]));
     const first = Math.max(0, mk.images.findIndex(x => !x.annotated));
-    annState = {ds, mk, tools, i: first, tool: 'subject', ann: null, cur: [], dirty: false};
+    annState = {ds, mk, tools, i: first, tool: 'subject', ann: null, cur: [], dirty: false,
+                smart: !!mk.sam && localStorage.getItem('d2d.annSmart') !== '0', sam: samBlank()};
   }
   const S = annState, img = S.mk.images[S.i];
   if (!S.ann) S.ann = Object.assign({subject: [], inner: [], points: {}}, await api(`/api/ds/${ds}/masks/${img.image_id}`));
@@ -674,10 +675,16 @@ async function pageAnnotate(m) {
     <div class="two" style="grid-template-columns:minmax(0,640px) minmax(260px,1fr);align-items:start">
       <div class="card" style="padding:10px"><canvas id="annC" width="640" height="640" style="width:100%;max-width:640px;cursor:crosshair;display:block" aria-label="Image to annotate"></canvas></div>
       <div class="card"><h3>Tool</h3>
-        ${S.tools.map(([k, l, kind, c], n) => `<label class="row" style="margin:6px 0;cursor:pointer"><input type="radio" name="annTool" value="${k}" ${S.tool === k ? 'checked' : ''} onchange="annState.tool=this.value;annState.cur=[];drawAnn()">
+        ${S.tools.map(([k, l, kind, c], n) => `<label class="row" style="margin:6px 0;cursor:pointer"><input type="radio" name="annTool" value="${k}" ${S.tool === k ? 'checked' : ''} onchange="annState.tool=this.value;annState.cur=[];annState.sam=samBlank();render()">
           <span style="width:12px;height:12px;border-radius:50%;background:${c};display:inline-block"></span><span>${n + 1} · ${esc(l)}</span>
           <span class="chip" id="cnt-${k}">${kind === 'poly' ? (S.ann[k] || []).length + ' shapes' : ((S.ann.points || {})[k] || []).length + ' points'}</span></label>`).join('')}
-        <div class="hint">Outlines: click around the edge, then double-click or press Enter to close the shape. Structures: click once on each one; right-click removes the nearest. Ctrl+Z undoes. Keys 1-${S.tools.length} switch tools.</div>
+        ${S.mk.sam ? `<label class="row" style="margin:10px 0 4px;cursor:pointer"><input type="checkbox" ${S.smart ? 'checked' : ''} onchange="annSmart(this.checked)">
+          <span><b>Smart select (SAM 2.1)</b> for outlines</span></label>` : ''}
+        ${S.smart && annKind() === 'poly' ? `<div class="hint">Click inside an object, or drag a box around it. Add clicks to grow the outline; shift-click or right-click where it should not reach. Enter or double-click keeps it, Esc drops it, [ and ] step between smaller and larger guesses, Ctrl+Z removes the last click.</div>
+          <div class="row" style="margin-top:6px"><button onclick="samStep(-1)" id="samLess" disabled>Smaller</button><button onclick="samStep(1)" id="samMore" disabled>Larger</button>
+            <button class="primary" onclick="samAccept()" id="samOk" disabled>Keep outline</button><button class="ghost" onclick="samDrop()">Clear</button></div>
+          <div class="hint" id="samMsg"></div>`
+        : `<div class="hint">Outlines: click around the edge, then double-click or press Enter to close the shape. Structures: click once on each one; right-click removes the nearest. Ctrl+Z undoes. Keys 1-${S.tools.length} switch tools.</div>`}
         <div class="row" style="margin-top:12px"><button onclick="annClearTool()">Clear this tool</button></div>
         <div class="row" style="margin-top:12px"><button onclick="annGo(-1)" ${S.i ? '' : 'disabled'}>← Previous</button>
           <button class="primary" onclick="annSave(1)">Save &amp; next →</button><button class="ghost" onclick="annSave(1, true)">Skip image</button></div>
@@ -687,11 +694,24 @@ async function pageAnnotate(m) {
   S.im.onload = drawAnn;
   S.im.src = img.url;
   const pos = e => { const r = c.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * 512, (e.clientY - r.top) / r.height * 512]; };
-  const kind = () => S.tools.find(t => t[0] === S.tool)[2];
-  c.onclick = e => { const p = pos(e); if (kind() === 'poly') S.cur.push(p); else { (S.ann.points[S.tool] = S.ann.points[S.tool] || []).push(p); } S.dirty = true; drawAnn(); };
-  c.ondblclick = e => { e.preventDefault(); annClose(); };
+  const kind = annKind;
+  const smart = () => S.smart && kind() === 'poly';
+  // Smart select: a press and release in place is a click (a point), a drag is a box.
+  c.onmousedown = e => { if (smart() && e.button === 0) { S.sam.down = pos(e); S.sam.drag = null; } };
+  c.onmousemove = e => { if (smart() && S.sam.down) { S.sam.drag = pos(e); drawAnn(); } };
+  c.onmouseup = e => {
+    if (!smart() || e.button !== 0 || !S.sam.down) return;
+    const a = S.sam.down, b = pos(e);
+    S.sam.down = null; S.sam.drag = null;
+    if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 6) S.sam.box = [a[0], a[1], b[0], b[1]];
+    else samPoint(b, e.shiftKey || e.altKey ? 0 : 1);
+    samAsk();
+  };
+  c.onclick = e => { if (smart()) return; const p = pos(e); if (kind() === 'poly') S.cur.push(p); else { (S.ann.points[S.tool] = S.ann.points[S.tool] || []).push(p); } S.dirty = true; drawAnn(); };
+  c.ondblclick = e => { e.preventDefault(); if (smart()) samAccept(); else annClose(); };
   c.oncontextmenu = e => {
     e.preventDefault();
+    if (smart()) { samPoint(pos(e), 0); samAsk(); return; }
     if (kind() !== 'point') return;
     const p = pos(e), list = S.ann.points[S.tool] || [];
     if (!list.length) return;
@@ -701,10 +721,65 @@ async function pageAnnotate(m) {
   };
   document.onkeydown = e => {
     if (page !== 'annotate') return;
-    if (e.key === 'Enter') annClose();
+    const sm = S.smart && annKind() === 'poly';
+    if (sm && e.key === 'Enter') samAccept();
+    else if (sm && e.key === 'Escape') samDrop();
+    else if (sm && (e.key === '[' || e.key === ']')) samStep(e.key === ']' ? 1 : -1);
+    else if (sm && e.key === 'z' && (e.ctrlKey || e.metaKey) && (S.sam.points.length || S.sam.box)) samUndo();
+    else if (e.key === 'Enter') annClose();
     else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) annUndo();
-    else if (/^[1-9]$/.test(e.key) && S.tools[+e.key - 1]) { S.tool = S.tools[+e.key - 1][0]; S.cur = []; render(); }
+    else if (/^[1-9]$/.test(e.key) && S.tools[+e.key - 1]) { S.tool = S.tools[+e.key - 1][0]; S.cur = []; S.sam = samBlank(); render(); }
   };
+}
+function annKind() { const S = annState; return S.tools.find(t => t[0] === S.tool)[2]; }
+// --- smart select: SAM 2.1 outlines from clicks and boxes, kept as ordinary outlines ------------
+function samBlank() { return {points: [], labels: [], box: null, cands: [], k: 0, seq: 0, busy: false, down: null, drag: null}; }
+function annSmart(on) { annState.smart = on; annState.sam = samBlank(); localStorage.setItem('d2d.annSmart', on ? '1' : '0'); render(); }
+function samPoint(p, label) {
+  const sm = annState.sam;
+  // A double-click also fires two clicks at the same spot: keep one.
+  if (sm.points.some((q, j) => sm.labels[j] === label && Math.hypot(q[0] - p[0], q[1] - p[1]) < 3)) return;
+  sm.points.push(p); sm.labels.push(label);
+}
+async function samAsk() {
+  const S = annState, sm = S.sam, img = S.mk.images[S.i];
+  drawAnn();
+  if (!sm.box && !sm.labels.includes(1)) { sm.cands = []; samStatus(); drawAnn(); return; }
+  const seq = ++sm.seq;
+  sm.busy = true; samStatus();
+  try {
+    const r = await api(`/api/ds/${ds}/masks/${img.image_id}/sam`, {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({points: sm.points, labels: sm.labels, box: sm.box})});
+    if (annState !== S || S.sam !== sm || seq !== sm.seq) return;          // a newer click or another image
+    sm.cands = r.candidates || []; sm.k = Math.max(0, sm.cands.length - 1);
+  } catch (e) { if (S.sam === sm) { sm.cands = []; sm.error = e.message; } }
+  if (S.sam === sm && seq === sm.seq) { sm.busy = false; samStatus(); drawAnn(); }
+}
+function samStatus() {
+  const sm = annState.sam, el = $('#samMsg');
+  const c = sm.cands[sm.k];
+  if (el) el.textContent = sm.busy ? (annState.samWarm ? 'Segmenting…' : 'Segmenting… (the first click loads SAM, up to half a minute)')
+    : sm.error ? 'SAM failed: ' + sm.error
+    : c ? `${fmt(c.area_px, 0)} px, ${c.polygons.length} piece${c.polygons.length === 1 ? '' : 's'}, SAM confidence ${c.score.toFixed(2)}` + (sm.cands.length > 1 ? ` · guess ${sm.k + 1} of ${sm.cands.length}` : '')
+    : (sm.points.length || sm.box) ? 'Nothing found there.' : '';
+  if (!sm.busy && !sm.error && (sm.cands.length || sm.points.length || sm.box)) annState.samWarm = true;
+  sm.error = sm.busy ? null : sm.error;
+  const set = (id, on) => { const b = $('#' + id); if (b) b.disabled = !on; };
+  set('samLess', sm.k > 0); set('samMore', sm.k < sm.cands.length - 1); set('samOk', !!c);
+}
+function samStep(d) { const sm = annState.sam; sm.k = Math.max(0, Math.min(sm.cands.length - 1, sm.k + d)); samStatus(); drawAnn(); }
+function samAccept() {
+  const S = annState, c = S.sam.cands[S.sam.k];
+  if (!c) return false;
+  (S.ann[S.tool] = S.ann[S.tool] || []).push(...c.polygons.map(p => p.map(q => [q[0], q[1]])));
+  S.dirty = true; S.sam = samBlank(); samStatus(); drawAnn();
+  return true;
+}
+function samDrop() { annState.sam = samBlank(); samStatus(); drawAnn(); }
+function samUndo() {
+  const sm = annState.sam;
+  if (sm.points.length) { sm.points.pop(); sm.labels.pop(); } else sm.box = null;
+  samAsk();
 }
 function annClose() {
   const S = annState;
@@ -740,6 +815,24 @@ function drawAnn() {
     const cnt = $(`#cnt-${key}`);
     if (cnt) cnt.textContent = kind === 'poly' ? (S.ann[key] || []).length + ' shapes' : ((S.ann.points || {})[key] || []).length + ' points';
   }
+  const sm = S.sam;
+  if (sm && S.smart) {
+    const col = S.tools.find(t => t[0] === S.tool)[3], cand = sm.cands[sm.k];
+    if (cand) {
+      x.fillStyle = col; x.strokeStyle = col; x.lineWidth = 2; x.setLineDash([6, 4]);
+      for (const poly of cand.polygons) {
+        x.beginPath(); poly.forEach(([px, py], j) => j ? x.lineTo(px * k, py * k) : x.moveTo(px * k, py * k)); x.closePath();
+        x.globalAlpha = 0.35; x.fill(); x.globalAlpha = 1; x.stroke();
+      }
+      x.setLineDash([]);
+    }
+    const bx = sm.drag && sm.down ? [...sm.down, ...sm.drag] : sm.box;
+    if (bx) { x.strokeStyle = '#4cc3ff'; x.lineWidth = 2; x.setLineDash([4, 3]); x.strokeRect(Math.min(bx[0], bx[2]) * k, Math.min(bx[1], bx[3]) * k, Math.abs(bx[2] - bx[0]) * k, Math.abs(bx[3] - bx[1]) * k); x.setLineDash([]); }
+    sm.points.forEach(([px, py], j) => {
+      x.beginPath(); x.arc(px * k, py * k, 5, 0, 7); x.fillStyle = sm.labels[j] ? '#2fbf71' : '#e0457b'; x.fill();
+      x.lineWidth = 1.5; x.strokeStyle = '#fff'; x.stroke();
+    });
+  }
   if (S.cur.length) {
     x.strokeStyle = S.tools.find(t => t[0] === S.tool)[3]; x.setLineDash([5, 4]); x.beginPath();
     S.cur.forEach(([px, py], j) => j ? x.lineTo(px * k, py * k) : x.moveTo(px * k, py * k)); x.stroke(); x.setLineDash([]);
@@ -748,6 +841,7 @@ function drawAnn() {
 async function annSave(step, skip) {
   const S = annState, img = S.mk.images[S.i];
   if (S.cur.length >= 3) annClose();
+  if (S.smart && S.sam.cands.length) samAccept();
   try {
     await api(`/api/ds/${ds}/masks/${img.image_id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify(skip ? {skipped: true} : S.ann)});
@@ -759,7 +853,7 @@ function annGo(step) {
   const S = annState;
   const n = S.i + step;
   if (n >= S.mk.images.length) { annState = null; location.hash = 'data'; return; }
-  S.i = Math.max(0, n); S.ann = null; S.cur = []; S.dirty = false;
+  S.i = Math.max(0, n); S.ann = null; S.cur = []; S.dirty = false; S.sam = samBlank();
   render();
 }
 

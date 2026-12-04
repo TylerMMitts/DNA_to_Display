@@ -593,6 +593,87 @@ function agreeCell(a) {
   const r = a.trait_r, cls = r >= 0.9 ? 'ok' : r >= 0.7 ? 'warn' : 'fail';
   return `<span class="chip ${cls}">r ${fmt(r, 2)}</span> ${esc(a.trait)}${a.trait_error_pct != null ? ` · ${fmt(a.trait_error_pct, 0)}% off` : ''}`;
 }
+function errText(e) { try { return JSON.parse(e.message).detail || e.message; } catch (x) { return e.message; } }
+function traitsCard(traits, ct) {
+  const gone = (ct && ct.removed) || [];
+  return `<div class="card" style="margin-top:12px"><div class="card-head"><h3>Traits scored <span class="sub">${traits.length} kept${gone.length ? ` · ${gone.length} removed` : ''}</span></h3>
+      <div class="actions">${traits.length ? csvBtn('traits_scored') : ''}</div></div>
+    ${traits.length ? `<div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Trait</th><th>Measured as</th><th>Unit</th><th>Imported match</th><th></th></tr></thead><tbody>
+      ${traits.map(t => `<tr><td>${esc(t.label)}${t.custom ? ' <span class="chip">yours</span>' : ''}</td><td><code>${esc(t.measured_name)}</code></td><td>${esc(t.unit || '')}</td><td>${esc(t.imported_match || '')}</td>
+        <td class="num">${ct ? `<button class="ghost" onclick="traitRemove('${esc(t.measured_name)}')" title="Stop scoring this trait (it can be restored)">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`
+      : '<div class="empty">Run the traits stage.</div>'}
+    ${gone.length ? `<div class="hint" style="margin-top:10px">Removed (not scored, kept out when the traits stage runs again):
+      ${gone.map(t => `<span class="chip">${esc(t.label)} <a href="javascript:void 0" onclick="traitRestore('${esc(t.measured_name)}')">restore</a></span>`).join(' ')}</div>` : ''}
+    <div style="display:none">${table('traits_scored', traits, [['label', 'Trait'], ['measured_name', 'Measured as'], ['unit', 'Unit'], ['imported_match', 'Imported match']])}</div></div>`;
+}
+async function traitRemove(name) {
+  if (!confirm(`Stop scoring ${name}? It stays measured and can be restored.`)) return;
+  try { await post(`/api/ds/${ds}/traits/${encodeURIComponent(name)}/remove`); } catch (e) { alert(errText(e)); }
+  render();
+}
+async function traitRestore(name) {
+  try { await post(`/api/ds/${ds}/traits/${encodeURIComponent(name)}/restore`); } catch (e) { alert(errText(e)); }
+  render();
+}
+function customTraitsCard(ct) {
+  if (!ct) return '';
+  const need = ct.min_images;
+  const acc = t => {
+    const a = t.accuracy || {};
+    if (!a.images) return '';
+    const fit = t.kind === 'region' ? `area r ${a.r ?? '—'}${a.area_error_pct != null ? `, area off by ${fmt(a.area_error_pct, 0)}%` : ''}`
+                                    : `count r ${a.r ?? '—'}, count off by ${fmt(a.count_error, 1)} (mean ${fmt(a.mean_count, 1)})`;
+    return `<span class="chip ${t.verdict === 'good' ? 'ok' : t.verdict === 'poor' ? 'fail' : 'warn'}">${esc(t.verdict)}</span> on images it did not learn from (${a.folds}-fold, ${a.images} images): overlap IoU ${a.iou ?? '—'}, ${fit}`;
+  };
+  const row = t => {
+    const ready = t.annotated_now >= need;
+    const st = t.running ? `<span class="chip warn">${t.status === 'measuring' ? 'measuring every image…' : 'learning…'}</span>`
+      : t.status === 'failed' ? `<span class="chip fail">failed</span> <span class="k">${esc(t.error || '')}</span>`
+      : t.status === 'learned' ? '<span class="chip ok">measured</span>' : '<span class="chip">needs annotations</span>';
+    return `<div class="issue info" style="margin:8px 0"><div class="row" style="justify-content:space-between;flex-wrap:wrap;gap:8px">
+        <div><b>${esc(t.label)}</b> <span class="k">${t.kind === 'region' ? 'area of a region' : 'count of objects'} · <code>${esc(t.name)}</code></span> ${st}</div>
+        <div class="row" style="gap:6px"><button onclick="annotateTrait('${esc(t.name)}')">Annotate</button>
+          <button class="primary" onclick="learnTrait('${esc(t.name)}')" ${ready && !ct.busy ? '' : 'disabled'} title="${ready ? '' : `annotate at least ${need} images first`}">${t.status === 'learned' ? 'Learn again' : 'Learn &amp; measure'}</button>
+          <button class="ghost" onclick="deleteTrait('${esc(t.name)}', '${esc(t.label)}')" ${ct.busy ? 'disabled' : ''}>Delete</button></div></div>
+      ${t.description ? `<div class="k" style="margin-top:4px">${esc(t.description)}</div>` : ''}
+      <div class="k" style="margin-top:4px">${t.annotated_now} of ${need}+ images annotated (${t.present_now} with it outlined, ${t.annotated_now - t.present_now} without)${t.learned ? ` · learned ${esc(t.learned)} from ${t.annotated}` : ''}</div>
+      ${acc(t) ? `<div class="k" style="margin-top:4px">${acc(t)}</div>` : ''}</div>`;
+  };
+  return `<div class="card" style="margin-top:12px"><div class="card-head"><h3>Your own traits <span class="sub">defined by you, learned from your annotations</span></h3></div>
+    <div class="hint">Name a trait d2d does not measure, then outline it on the sample images in the annotation tool (smart select makes that a click or a box). Leave it empty on an image that does not have it: the model learns from both. From ${need} or more annotated images it learns the trait, says how well it matches your outlines on images it did not learn from, and measures it on every image, generated ones included.</div>
+    ${(ct.traits || []).map(row).join('')}
+    <div class="row" style="margin-top:12px;gap:8px;flex-wrap:wrap">
+      <input id="ctLabel" placeholder="Trait name, e.g. Barren tip" style="min-width:200px">
+      <select id="ctKind"><option value="region">Area of a region</option><option value="objects">Count of objects</option></select>
+      <input id="ctDesc" placeholder="What to outline (optional)" style="min-width:240px">
+      <button class="primary" onclick="addTrait()">Add trait</button></div>
+    <div class="hint" id="ctMsg"></div></div>`;
+}
+async function addTrait() {
+  const label = $('#ctLabel').value.trim();
+  if (!label) { $('#ctMsg').textContent = 'Give the trait a name.'; return; }
+  try { await post(`/api/ds/${ds}/custom-traits`, {label, kind: $('#ctKind').value, description: $('#ctDesc').value}); }
+  catch (e) { $('#ctMsg').textContent = errText(e); return; }
+  annState = null;
+  render();
+}
+async function learnTrait(name) {
+  try { await post(`/api/ds/${ds}/custom-traits/${encodeURIComponent(name)}/learn`); } catch (e) { alert(errText(e)); }
+  render();
+  const poll = setInterval(async () => {
+    if (page !== 'data') return clearInterval(poll);
+    const ct = await api(`/api/ds/${ds}/custom-traits`).catch(() => null);
+    if (!ct || !ct.busy) { clearInterval(poll); render(); }
+  }, 4000);
+}
+async function deleteTrait(name, label) {
+  if (!confirm(`Delete your trait "${label}"? Its learned model and measurements go; your annotations are kept, so adding it again under the same name reuses them.`)) return;
+  try { await api(`/api/ds/${ds}/custom-traits/${encodeURIComponent(name)}`, {method: 'DELETE'}); } catch (e) { alert(errText(e)); }
+  annState = null;
+  render();
+}
+function annotateTrait(name) { annState = null; annStartTool = name; location.hash = 'annotate'; }
+let annStartTool = null;
 function traitExamplesCard(tx) {
   if (!tx) return '';
   const items = tx.items || [];
@@ -665,19 +746,30 @@ async function pageAnnotate(m) {
     const tools = [['subject', 'Subject outline', 'poly', '#F1B82D']];
     if (mk.structures.inner) tools.push(['inner', 'Inner region', 'poly', '#6b93f0']);
     (mk.structures.blobs || []).forEach((b, i) => tools.push([b.name, `${b.name.replace(/_/g, ' ')} (${b.polarity}, ${b.min_area_px}-${b.max_area_px} px)`, 'point', BLOB_COLOURS[i % BLOB_COLOURS.length]]));
-    const first = Math.max(0, mk.images.findIndex(x => !x.annotated));
-    annState = {ds, mk, tools, i: first, tool: 'subject', ann: null, cur: [], dirty: false,
+    // Your own traits: outlines, one tool each; colours continue after the structures'.
+    const nb = (mk.structures.blobs || []).length;
+    (mk.structures.custom || []).forEach((t, i) => tools.push([t.name, `${t.label} (yours: ${t.kind === 'region' ? 'region' : 'each object'})`, 'poly', BLOB_COLOURS[(nb + i) % BLOB_COLOURS.length], true]));
+    const start = annStartTool && tools.some(t => t[0] === annStartTool) ? annStartTool : 'subject';
+    annStartTool = null;
+    const first = start !== 'subject' ? 0 : Math.max(0, mk.images.findIndex(x => !x.annotated));
+    annState = {ds, mk, tools, i: first, tool: start, ann: null, cur: [], dirty: false, visited: new Set([start]),
                 smart: !!mk.sam && localStorage.getItem('d2d.annSmart') !== '0', sam: samBlank()};
   }
   const S = annState, img = S.mk.images[S.i];
-  if (!S.ann) S.ann = Object.assign({subject: [], inner: [], points: {}}, await api(`/api/ds/${ds}/masks/${img.image_id}`));
+  if (!S.ann) {
+    S.ann = Object.assign({subject: [], inner: [], points: {}}, await api(`/api/ds/${ds}/masks/${img.image_id}`));
+    // Your traits' outlines sit beside subject and inner while editing; split again on saving.
+    for (const t of S.tools) if (t[4]) S.ann[t[0]] = (S.ann.custom || {})[t[0]] || [];
+    S.visited = new Set([S.tool, ...(S.ann.custom_done || [])]);
+  }
   m.innerHTML = head('Mask check', `Annotate ${S.i + 1} of ${S.mk.images.length}`, `<a class="btn" href="#data">Done</a>`) + `
     <div class="two" style="grid-template-columns:minmax(0,640px) minmax(260px,1fr);align-items:start">
       <div class="card" style="padding:10px"><canvas id="annC" width="640" height="640" style="width:100%;max-width:640px;cursor:crosshair;display:block" aria-label="Image to annotate"></canvas></div>
       <div class="card"><h3>Tool</h3>
-        ${S.tools.map(([k, l, kind, c], n) => `<label class="row" style="margin:6px 0;cursor:pointer"><input type="radio" name="annTool" value="${k}" ${S.tool === k ? 'checked' : ''} onchange="annState.tool=this.value;annState.cur=[];annState.sam=samBlank();render()">
+        ${S.tools.map(([k, l, kind, c], n) => `<label class="row" style="margin:6px 0;cursor:pointer"><input type="radio" name="annTool" value="${k}" ${S.tool === k ? 'checked' : ''} onchange="annState.tool=this.value;annState.visited.add(this.value);annState.cur=[];annState.sam=samBlank();render()">
           <span style="width:12px;height:12px;border-radius:50%;background:${c};display:inline-block"></span><span>${n + 1} · ${esc(l)}</span>
           <span class="chip" id="cnt-${k}">${kind === 'poly' ? (S.ann[k] || []).length + ' shapes' : ((S.ann.points || {})[k] || []).length + ' points'}</span></label>`).join('')}
+        ${(S.tools.find(t => t[0] === S.tool) || [])[4] ? `<div class="callout" style="margin:8px 0">Outline every <b>${esc(S.tool.replace(/_/g, ' '))}</b> in this image${(S.mk.structures.custom.find(t => t.name === S.tool) || {}).kind === 'objects' ? ', each one separately' : ''}. If the image has none, leave it empty and save: that counts as "not present".</div>` : ''}
         ${S.mk.sam ? `<label class="row" style="margin:10px 0 4px;cursor:pointer"><input type="checkbox" ${S.smart ? 'checked' : ''} onchange="annSmart(this.checked)">
           <span><b>Smart select (SAM 2.1)</b> for outlines</span></label>` : ''}
         ${S.smart && annKind() === 'poly' ? `<div class="hint">Click inside an object, or drag a box around it. Add clicks to grow the outline; shift-click or right-click where it should not reach. Enter or double-click keeps it, Esc drops it, [ and ] step between smaller and larger guesses, Ctrl+Z removes the last click.</div>
@@ -728,7 +820,7 @@ async function pageAnnotate(m) {
     else if (sm && e.key === 'z' && (e.ctrlKey || e.metaKey) && (S.sam.points.length || S.sam.box)) samUndo();
     else if (e.key === 'Enter') annClose();
     else if (e.key === 'z' && (e.ctrlKey || e.metaKey)) annUndo();
-    else if (/^[1-9]$/.test(e.key) && S.tools[+e.key - 1]) { S.tool = S.tools[+e.key - 1][0]; S.cur = []; S.sam = samBlank(); render(); }
+    else if (/^[1-9]$/.test(e.key) && S.tools[+e.key - 1]) { S.tool = S.tools[+e.key - 1][0]; S.visited.add(S.tool); S.cur = []; S.sam = samBlank(); render(); }
   };
 }
 function annKind() { const S = annState; return S.tools.find(t => t[0] === S.tool)[2]; }
@@ -844,10 +936,20 @@ async function annSave(step, skip) {
   if (S.smart && S.sam.cands.length) samAccept();
   try {
     await api(`/api/ds/${ds}/masks/${img.image_id}`, {method: 'PUT', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify(skip ? {skipped: true} : S.ann)});
+      body: JSON.stringify(skip ? {skipped: true} : annBody(S))});
     img.annotated = true;
   } catch (e) { $('#annMsg').textContent = 'Not saved: ' + e.message; return; }
   annGo(step);
+}
+function annBody(S) {
+  const own = S.tools.filter(t => t[4]).map(t => t[0]);
+  const body = {subject: S.ann.subject, inner: S.ann.inner, points: S.ann.points, custom: {}, custom_done: []};
+  for (const k of own) {
+    body.custom[k] = S.ann[k] || [];
+    // Annotated on this image: its tool was opened here (or before), or something was outlined.
+    if (S.visited.has(k) || body.custom[k].length) body.custom_done.push(k);
+  }
+  return body;
 }
 function annGo(step) {
   const S = annState;
@@ -994,8 +1096,10 @@ async function pageData(m) {
   try { if (tr.decision) zk = await api(`/api/ds/${ds}/zoo`); } catch (e) {}
   let tx = null;
   try { if (tr.decision) tx = await api(`/api/ds/${ds}/trait-examples`); } catch (e) {}
+  let ct = null;
+  try { if (tr.decision) ct = await api(`/api/ds/${ds}/custom-traits`); } catch (e) {}
   const r = im.report || {};
-  const traits = (tr.decision && tr.decision.traits) || [];
+  const traits = (ct && ct.scored) || (tr.decision && tr.decision.traits) || [];
   const cands = (tr.report && tr.report.candidates) || [];
   tables = {};
   m.innerHTML = head('Inputs', 'Images &amp; traits') + `
@@ -1010,8 +1114,8 @@ async function pageData(m) {
     <div class="figs">${[...im.figures, ...tr.figures].map(f => `<figure><a href="${f.url}" target="_blank"><img loading="lazy" src="${f.url}" alt="${esc(f.name)}"></a><figcaption>${esc(f.name)}</figcaption></figure>`).join('')}</div>
     ${(r.drift || []).length ? `<div class="card" style="margin-top:12px"><div class="card-head"><h3>Batch drift <span class="sub">share of each image feature's variance that lies between groups</span></h3><div class="actions">${csvBtn('drift')}</div></div><div style="margin-top:10px">
       ${table('drift', r.drift, [['grouping', 'Grouping'], ['label', 'Feature'], ['groups', 'Groups', 'num'], ['images', 'Images', 'num'], ['eta2', 'Between-group share', 'pct'], ['eta2', '', 'bar'], ['median_ratio', 'Max / min median', 'num', 2], ['flagged', 'Flagged']])}</div></div>` : ''}
-    <div class="card" style="margin-top:12px"><div class="card-head"><h3>Traits scored</h3><div class="actions">${traits.length ? csvBtn('traits_scored') : ''}</div></div><div style="margin-top:10px">
-    ${traits.length ? table('traits_scored', traits, [['label', 'Trait'], ['measured_name', 'Measured as'], ['unit', 'Unit'], ['imported_match', 'Imported match']]) : '<div class="empty">Run the traits stage.</div>'}</div></div>
+    ${traitsCard(traits, ct)}
+    ${customTraitsCard(ct)}
     ${traitExamplesCard(tx)}
     ${maskCard(mk)}
     ${zooCard(zk)}

@@ -418,6 +418,10 @@ class Traits(Stage):
             recipe['zoo'] = picks
             if any('fewshot_dinov2' in (z['model'], z.get('size_model')) for z in picks):
                 recipe['fewshot_path'] = str(fewshot_path(ds))
+        # The person's own traits (learned from their annotations) join; traits they removed stay out.
+        from ..custom_traits import merge
+        recipe, kept = merge(ds, recipe, d['traits'])
+        d = dict(d, traits=kept)
         m = measure_paths([ds.scaled_dir() / f for f in meta.scaled_filename], recipe)
         m.insert(0, 'line', meta.genotype.values)
         out = ds.results_dir / 'traits'

@@ -223,6 +223,9 @@ def measure_array(a, recipe=DEFAULT_RECIPE, return_masks=False):
         from . import zoo
         masks, out = zoo.apply(recipe['zoo'], a, masks, out, fewshot=zoo.fewshot_cached(recipe.get('fewshot_path')),
                                recipe=recipe)
+    if recipe.get('custom'):
+        from . import custom_traits
+        masks, out = custom_traits.apply(recipe['custom'], a, masks, out)
     _to_um(out, recipe.get('um_per_px') or 0)
     return (out, masks) if return_masks else out
 
@@ -232,7 +235,9 @@ def _to_um(out, um):
         return
     for k in list(out):
         if k.endswith('_px'):
-            sq = k.startswith(('area', 'inner_area', 'convex_area')) or 'mean_area' in k
+            # Areas: the subject's, the inner region's, every structure's (<name>_area_px, its
+            # _mean_area_px); squared. Everything else in px is a length.
+            sq = k.startswith(('area', 'convex_area')) or k.endswith('_area_px')
             out[k[:-3] + ('_um2' if sq else '_um')] = out[k] * (um ** 2 if sq else um)
 
 
@@ -299,7 +304,8 @@ def measure_paths(paths, recipe=DEFAULT_RECIPE):
     # and an image; twelve at once ran a 16 GB laptop out of memory (resources.py).
     from . import resources
     # Zoo models run on the GPU, loaded once: in this process, one image at a time.
-    n = resources.workers(per_worker_gb=0.6) if len(paths) > 48 and not recipe.get('zoo') else 0
+    gpu = recipe.get('zoo') or recipe.get('custom')
+    n = resources.workers(per_worker_gb=0.6) if len(paths) > 48 and not gpu else 0
     if n:
         from concurrent.futures import ProcessPoolExecutor
         with ProcessPoolExecutor(max_workers=n) as ex:

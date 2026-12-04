@@ -432,6 +432,98 @@ def masks_score(name: str):
         raise HTTPException(409, str(e))
 
 
+# --- the person's own traits: define, annotate, learn; remove and restore any trait -------------
+
+@app.get('/api/ds/{name}/custom-traits')
+def custom_traits_status(name: str):
+    from .. import custom_traits as CT
+    ds = _ds(name)
+    counts = CT.annotated_counts(ds)
+    items = []
+    for t in CT.defined(ds):
+        job = _jobs.get((ds.name, f'custom-{t["name"]}'))
+        running = bool(job and job.is_alive())
+        n, present = counts.get(t['name'], (0, 0))
+        status = t.get('status', '')
+        if status in ('learning', 'measuring') and not running:     # the dashboard restarted mid-way
+            status = 'failed'
+            t['error'] = t.get('error') or 'stopped before it finished (the dashboard restarted?); learn again'
+        items.append({**t, 'status': status, 'running': running, 'annotated_now': n, 'present_now': present})
+    cfg = ds.config().get('traits') or {}
+    return _clean({'traits': items, 'removed': CT.removed(ds), 'min_images': CT.MIN_IMAGES,
+                   'scored': cfg.get('traits') or [], 'kinds': list(CT.KINDS),
+                   'busy': any(n == name and k.startswith('custom-') and t.is_alive() for (n, k), t in _jobs.items())})
+
+
+@app.post('/api/ds/{name}/custom-traits')
+def custom_traits_add(name: str, body: dict = Body(...)):
+    from .. import custom_traits as CT
+    try:
+        return CT.add(_ds(name), body.get('label', ''), body.get('kind', ''), body.get('description', ''))
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.delete('/api/ds/{name}/custom-traits/{trait}')
+def custom_traits_delete(name: str, trait: str):
+    from .. import custom_traits as CT
+    ds = _ds(name)
+    if any(n == name and k.startswith('custom-') and t.is_alive() for (n, k), t in _jobs.items()):
+        raise HTTPException(409, 'a trait is being learned; wait for it to finish')
+    try:
+        CT.delete(ds, _safe_name(trait))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return {'deleted': trait}
+
+
+@app.post('/api/ds/{name}/custom-traits/{trait}/learn')
+def custom_traits_learn(name: str, trait: str):
+    from .. import custom_traits as CT
+    ds = _ds(name)
+    trait = _safe_name(trait)
+    try:
+        CT.get(ds, trait)
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    if not (ds.config().get('traits') or {}).get('recipe'):
+        raise HTTPException(409, 'run the traits stage first')
+    # One at a time: each one re-measures every image and rewrites the trait table.
+    if any(n == name and k.startswith('custom-') and t.is_alive() for (n, k), t in _jobs.items()):
+        raise HTTPException(409, 'another trait is being learned; wait for it to finish')
+    n, _ = CT.annotated_counts(ds).get(trait, (0, 0))
+    if n < CT.MIN_IMAGES:
+        raise HTTPException(409, f'annotate at least {CT.MIN_IMAGES} images for this trait first ({n} so far)')
+
+    def run():
+        try:
+            CT.learn(ds, trait, log=lambda msg: None)
+        except Exception:  # noqa: BLE001 - recorded on the trait by learn()
+            pass
+    _background(ds, f'custom-{trait}', run)
+    return {'started': trait}
+
+
+@app.post('/api/ds/{name}/traits/{measured}/remove')
+def trait_remove(name: str, measured: str):
+    from .. import custom_traits as CT
+    try:
+        CT.remove_trait(_ds(name), _safe_name(measured))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return {'removed': measured}
+
+
+@app.post('/api/ds/{name}/traits/{measured}/restore')
+def trait_restore(name: str, measured: str):
+    from .. import custom_traits as CT
+    try:
+        CT.restore_trait(_ds(name), _safe_name(measured))
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+    return {'restored': measured}
+
+
 # --- trait examples: each measured trait's region drawn on images across its range ------------
 
 @app.get('/api/ds/{name}/trait-examples')

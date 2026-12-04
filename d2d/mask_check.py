@@ -46,9 +46,11 @@ def sample(ds):
 def structures(ds):
     """What there is to annotate, from the dataset's recipe."""
     r = (ds.config().get('traits') or {}).get('recipe') or {}
+    from .custom_traits import defined
     return {'subject': True, 'inner': bool((r.get('inner') or {}).get('enabled')),
             'blobs': [{'name': b['name'], 'polarity': b['polarity'], 'min_area_px': b['min_area_px'],
-                       'max_area_px': b['max_area_px']} for b in r.get('blobs', [])]}
+                       'max_area_px': b['max_area_px']} for b in r.get('blobs', [])],
+            'custom': [{'name': t['name'], 'label': t['label'], 'kind': t['kind']} for t in defined(ds)]}
 
 
 def load(ds, image_id):
@@ -60,6 +62,21 @@ def save(ds, image_id, ann):
     clean = {'subject': _polys(ann.get('subject')), 'inner': _polys(ann.get('inner')),
              'points': {str(k): [[float(x), float(y)] for x, y in v] for k, v in (ann.get('points') or {}).items()},
              'skipped': bool(ann.get('skipped'))}
+    # The person's own traits: outlines per trait, and which traits were annotated on this image
+    # (a trait annotated with nothing outlined is absent from the image, not unknown). Traits
+    # annotated before and not shown this time are kept.
+    from .custom_traits import defined
+    names = {t['name'] for t in defined(ds)}
+    old = load(ds, image_id) or {}
+    custom = {k: v for k, v in (old.get('custom') or {}).items()}
+    done = set(old.get('custom_done') or [])
+    for k, v in (ann.get('custom') or {}).items():
+        if k in names:
+            custom[k] = _polys(v)
+    done |= {k for k in ann.get('custom_done') or [] if k in names}
+    if not clean['skipped']:
+        clean['custom'] = {k: v for k, v in custom.items() if v}
+        clean['custom_done'] = sorted(done)
     ann_dir(ds).mkdir(parents=True, exist_ok=True)
     (ann_dir(ds) / f'{image_id}.json').write_text(json.dumps(clean))
     return clean

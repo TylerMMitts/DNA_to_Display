@@ -44,6 +44,9 @@ def region_of(name, recipe):
     for z in recipe.get('zoo') or []:
         if base.startswith(z['structure'] + '_') and z['structure'] not in ('subject', 'inner'):
             return z['structure'], 'objects' if base.endswith('_count') else 'fill'
+    for c in recipe.get('custom') or []:
+        if base.startswith(c['name'] + '_'):
+            return c['name'], 'objects' if base.endswith('_count') else 'fill'
     for b in recipe.get('blobs') or []:
         if base.startswith(b['name'] + '_'):
             return b['name'], 'objects' if base.endswith('_count') else 'fill'

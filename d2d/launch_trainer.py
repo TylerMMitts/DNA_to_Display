@@ -463,6 +463,9 @@ def train_planned(name, which):
                                env={**os.environ, **{k: str(v) for k, v in extra.items()}})
         if code:
             raise SystemExit(f'd2d: {w} training stopped with exit code {code}; the runs after it were not started')
+    # The zip the dashboard's Import results reads, as d2d.train writes it.
+    from .train import pack
+    pack(ds)
 
 
 if __name__ == '__main__':

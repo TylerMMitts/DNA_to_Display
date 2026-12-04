@@ -151,7 +151,9 @@ def _analyze_guarded(ds, name):
     return f'analysis failed: {last[0][:300]} (full log: {log.name})'
 
 
-def decide(ds, name, backend=None, auto_approve=False, force_agent=False):
+def decide(ds, name, backend=None, auto_approve=False, force_agent=False, answered=False):
+    """answered: an agent has already written its decision (resume), so it is used as it is;
+    the "are the rules confident enough to skip the agent" check only decides whether to ask."""
     stage = get_stage(name)
     report = ds.report(name)
     if report is None:
@@ -162,7 +164,7 @@ def decide(ds, name, backend=None, auto_approve=False, force_agent=False):
     if bad:        # a bug in the stage, not in the agent
         raise RuntimeError(f'{name}: rule-based decision fails its own schema: {bad}')
     backend = llm.resolve_backend(backend)
-    if backend != 'rules' and not force_agent:
+    if backend != 'rules' and not force_agent and not answered:
         ask, why = stage.needs_agent(ds, report, default)
         if not ask:
             ds.log(name, f'agent skipped, rule-based answer is confident: {why}')
@@ -207,7 +209,7 @@ def resume(ds, name):
     st = ds.state()[name]
     task = read_json(llm.task_path(ds, name))
     if st['status'] == 'deciding' and task and task.get('status') == 'done':
-        return decide(ds, name, backend='claude-code')
+        return decide(ds, name, backend='claude-code', answered=True)
     return st
 
 

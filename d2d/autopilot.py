@@ -179,6 +179,10 @@ def _training_finished(ds):
     trainer wrote run_summary.json (it does so only at the end of a run, so a run
     trained elsewhere with a different epoch count also counts)."""
     target = int((ds.config().get('pipeline') or {}).get('epochs', 0) or 0)
+    # A planned run cut short (a walltime) after the stop rule would have ended it counts too.
+    from .launch_trainer import planned_runs, run_finished
+    if _has_checkpoint(ds) and any(run_finished(ds, s, e) for s, e in planned_runs(ds)):
+        return True
     for run in Q.find_runs(ds):
         if run['kind'] != 'diffusion':
             continue

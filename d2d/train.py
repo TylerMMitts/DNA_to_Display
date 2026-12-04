@@ -68,15 +68,54 @@ def run_dirs(base, name):
     return [p for p in base.glob('*') if p.is_dir() and any(p.name == f or p.name.startswith(f) for f in prefixes)]
 
 
+PACK_EPOCHS = 6   # per diffusion run, as many as QC renders on its candidate sheet (qc.MAX_CANDIDATES)
+
+
+def checkpoints_to_pack(mdir):
+    """The checkpoints QC and analysis need, not every one saved: _best.pt, the newest, and for a
+    diffusion run the epoch QC's rule picks from the history, the lowest validation loss, and a
+    spread of saved epochs around and after the pick, up to PACK_EPOCHS."""
+    pts = {int(p.stem.rsplit('_', 1)[1]): p for p in mdir.glob('*_epoch_*.pt')}
+    keep = set(sorted(pts)[-1:])
+    hist = ROOT / 'results' / 'training' / mdir.name / 'training_history.csv'
+    if pts and mdir.name.startswith('diffusion_') and hist.exists():
+        import pandas as pd
+        from . import qc_checks as Q
+        try:
+            h = pd.read_csv(hist)
+        except pd.errors.EmptyDataError:
+            h = pd.DataFrame()
+        anchors = []
+        sel = Q.select_epoch(h) if len(h) else None
+        if sel:
+            anchors.append(sel[0])
+        v = Q.smoothed_val(h) if len(h) else None
+        if v is not None:
+            saved = h.epoch.isin(list(pts))
+            if saved.any():
+                anchors.append(int(h.epoch[v[saved].idxmin()]))
+        if anchors:
+            # The anchors, a neighbour either side of the pick, then later epochs (4/3, 2x, 3x the
+            # pick): QC weighs cleaner images against memorisation, and these may look better.
+            a, step = anchors[0], Q.SAVE_EVERY
+            wanted = anchors + [a - step, a + step, round(a * 4 / 3), 2 * a, 3 * a]
+            picks = []
+            for w in wanted:
+                e = min(pts, key=lambda e: (abs(e - w), e))
+                if e not in picks:
+                    picks.append(e)
+            keep |= set(picks[:PACK_EPOCHS])
+    return list(mdir.glob('*_best.pt')) + [pts[e] for e in sorted(keep)]
+
+
 def pack(ds):
-    """The run folders and the best and newest checkpoint of each model, as one zip."""
+    """The run folders and the checkpoints QC needs (checkpoints_to_pack), as one zip."""
     out = PROJECT_ROOT / f'd2d_results_{ds.name}.zip'
     files = []
     for run in run_dirs(ROOT / 'results' / 'training', ds.name):
         files += [p for p in run.rglob('*') if p.is_file()]
     for mdir in run_dirs(ROOT / 'models', ds.name):
-        pts = sorted(mdir.glob('*_epoch_*.pt'), key=lambda p: int(p.stem.rsplit('_', 1)[1]))
-        files += list(mdir.glob('*_best.pt')) + pts[-1:]
+        files += checkpoints_to_pack(mdir)
     if not files:
         raise SystemExit('nothing to pack yet: no training runs for this dataset')
     with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, allowZip64=True) as z:

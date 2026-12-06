@@ -94,8 +94,16 @@ def evaluate(ds, role, n_seeds=N_SEEDS, checkpoint=None, progress=None):
         both = pd.DataFrame({'generated': g, 'truth': truth[truth_col]}).dropna()
         b = baseline.get(truth_col)
         r_b = float(pd.Series(b).reindex(both.index).corr(both.truth)) if b is not None else np.nan
+        # A proxy can fall as its imported trait rises (more kernel highlights, shorter kernels):
+        # the direction is the one real images show, over all lines, and the headline counts a
+        # generated r in that direction as agreement.
+        r_real = np.nan
+        if measured in real and not same_units(truth_col, measured):
+            rr = pd.DataFrame({'real': real[measured], 'truth': truth[truth_col]}).dropna()
+            r_real = float(rr.real.corr(rr.truth)) if len(rr) > 2 else np.nan
         rows.append({'trait': measured, 'label': labels.get(measured, measured), 'truth_column': truth_col,
                      'n_lines': len(both),
+                     'r_real_images': r_real, 'direction': -1 if r_real < 0 else 1,
                      'r_generated': float(both.generated.corr(both.truth)) if len(both) > 2 else np.nan,
                      'r_genomic_prediction': r_b,
                      'sd_ratio': float(both.generated.std() / both.truth.std()) if both.truth.std() else np.nan,
@@ -124,7 +132,7 @@ def evaluate(ds, role, n_seeds=N_SEEDS, checkpoint=None, progress=None):
     return {'checkpoint': ckpt.name, 'role': role, 'lines': int(gen.line.nunique()), 'images': int(len(gen)),
             'traits': acc.to_dict('records'),
             # Headline means over the traits the generated images can be measured on (_measurable).
-            'mean_r_generated': float(ok.r_generated.mean()) if len(ok) else None,
+            'mean_r_generated': float((ok.r_generated * ok.direction).mean()) if len(ok) else None,
             'mean_r_genomic_prediction': float(ok.r_genomic_prediction.mean()) if len(ok) else None,
             'unmeasurable_traits': [r['trait'] for r in rows if not r.get('measurable', True)],
             **extra,
@@ -274,6 +282,10 @@ class Analysis(Stage):
                            'swing anywhere from -1 to 1 by chance.')
         if report.get('gene_maps_note'):
             caveats.append(report['gene_maps_note'] + '.')
+        inverse = [t['trait'] for t in report['traits'] if t.get('direction') == -1]
+        if inverse:
+            caveats.append(f"{', '.join(inverse)} fall as their imported trait rises on real images too, so a "
+                           'negative r counts as agreement in the mean.')
         return {'headline': head, 'evaluate_test_lines': False,
                 'per_trait': [{'trait': t['trait'], 'comment': (f"r {t['r_generated']:.2f}"
                                + (f" vs GP {t['r_genomic_prediction']:.2f}" if num(t['r_genomic_prediction']) else ''))

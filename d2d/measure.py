@@ -54,16 +54,58 @@ def subject(a, tol, parts='largest', method='background', polarity='dark'):
     what is brighter. parts='all': a subject in many thin pieces (a branched root system):
     every piece but specks, unopened (opening erases one-pixel roots), holes kept.
     method='local_contrast': pixels darker (or brighter) than their own surroundings, for a
-    subject on an uneven backdrop (imaging.contrast_mask); parts does not apply."""
+    subject on an uneven backdrop (imaging.contrast_mask); parts does not apply.
+    parts='each': several solid subjects side by side (ears, seeds, leaves): every piece at
+    least PIECE_SHARE of the largest, each opened and filled.
+
+    A photo laid on a margin (ears on a dark scan bed inside a white border) first reads as one
+    filled rectangle; that panel is the backdrop, and the subject is looked for inside it,
+    against the panel's own colour."""
     if method == 'local_contrast':
         from .imaging import contrast_mask
         return contrast_mask(a, polarity)
+    m = _differs(a, tol)
+    panel = _panel(m)
+    if panel is not None:
+        y0, y1, x0, x1 = panel
+        inner = np.zeros(m.shape, bool)
+        inner[y0:y1, x0:x1] = subject(a[y0:y1, x0:x1], tol, parts)
+        return inner
+    return _pieces(m, parts)
+
+
+PIECE_SHARE = 0.3          # parts='each': pieces smaller than this share of the largest are not subjects
+
+
+def _differs(a, tol):
+    """Pixels unlike the background colour read from the image border."""
     border = np.concatenate([a[0], a[-1], a[:, 0], a[:, -1]])
-    bg = np.median(border, axis=0)
-    if bg.mean() < 0.5:
-        m = a.max(axis=2) > float(np.percentile(border.max(axis=1), 99)) + max(tol, 0.06)
-    else:
-        m = a.min(axis=2) < 1 - tol
+    if np.median(border, axis=0).mean() < 0.5:
+        return a.max(axis=2) > float(np.percentile(border.max(axis=1), 99)) + max(tol, 0.06)
+    return a.min(axis=2) < 1 - tol
+
+
+def _panel(m):
+    """(y0, y1, x0, x1) inside a backdrop panel when the mask is one filled rectangle covering
+    a large part of the image (a photo on a margin), else None."""
+    h, w = m.shape
+    if m.sum() < 0.2 * m.size:
+        return None
+    lab, n = ndimage.label(m)
+    big = lab == int(np.argmax(ndimage.sum(m, lab, range(1, n + 1)))) + 1
+    ys, xs = np.nonzero(big)
+    y0, y1, x0, x1 = ys.min(), ys.max() + 1, xs.min(), xs.max() + 1
+    if (y1 - y0) * (x1 - x0) < 0.2 * m.size or big.sum() < 0.97 * (y1 - y0) * (x1 - x0):
+        return None
+    if y1 - y0 >= h - 2 and x1 - x0 >= w - 2:
+        return None                     # the whole frame: no margin around it
+    k = max(2, int(round(0.01 * min(h, w))))         # inset past the panel's soft edge
+    if y1 - y0 <= 4 * k or x1 - x0 <= 4 * k:
+        return None
+    return y0 + k, y1 - k, x0 + k, x1 - k
+
+
+def _pieces(m, parts):
     if parts == 'all':
         lab, n = ndimage.label(m)
         if n == 0:
@@ -75,8 +117,22 @@ def subject(a, tol, parts='largest', method='background', polarity='dark'):
     if n == 0:
         return m
     sizes = ndimage.sum(m, lab, range(1, n + 1))
+    if parts == 'each':
+        return ndimage.binary_fill_holes(np.isin(lab, np.flatnonzero(sizes >= PIECE_SHARE * sizes.max()) + 1))
     m = lab == (int(np.argmax(sizes)) + 1)
     return ndimage.binary_fill_holes(m)
+
+
+def _each(m):
+    """Shape of several solid subjects: each piece's traits averaged, and how many there are."""
+    lab, n = ndimage.label(m)
+    per = [s for s in (_shape(lab == i) for i in range(1, n + 1)) if s]
+    if not per:
+        return {}
+    out = {k: float(np.nanmean([s[k] for s in per])) for k in per[0]}
+    out['pieces'] = float(len(per))
+    out['total_area_px'] = float(sum(s['area_px'] for s in per))
+    return out
 
 
 SPECK_PX = 10
@@ -170,7 +226,7 @@ def measure_array(a, recipe=DEFAULT_RECIPE, return_masks=False):
     masks['subject'] = m
     g = _grey(a)
     if recipe.get('shape', True):
-        out.update(_shape(m))
+        out.update(_each(m) if parts == 'each' else _shape(m))
         if parts == 'all':
             out.update(_network(m))
     if m.sum() < 10:

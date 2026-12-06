@@ -163,6 +163,8 @@ class Traits(Stage):
         piece_width = float(np.nanmedian(frag[:, 1])) if np.isfinite(frag[:, 1]).any() else np.nan
         if largest_share < 0.5 and piece_width < 3.5:      # many thin pieces: a root system
             trial['subject_parts'] = 'all'
+        elif largest_share < 0.6 and piece_width >= 6:     # a few solid subjects: ears, seeds, leaves
+            trial['subject_parts'] = 'each'
         imported, imp_cols = imported_traits(ds)
         images_cfg = cfg.get('images') or {}
         # Candidate subject masks. Local contrast is tried when the images stage found the subjects
@@ -307,8 +309,10 @@ class Traits(Stage):
                                            enum=['dark', 'bright']),
                 'subject_parts': string('largest: one solid subject (its largest piece, holes filled). all: a '
                                         'subject in many thin pieces, such as a branched root system: every '
-                                        'piece, plus depth, width, convex area and total length.',
-                                        enum=['largest', 'all']),
+                                        'piece, plus depth, width, convex area and total length. each: several '
+                                        'solid subjects side by side (ears, seeds, leaves): every piece measured '
+                                        'and averaged, plus pieces (their count) and total_area.',
+                                        enum=['largest', 'all', 'each']),
                 'inner': obj({'enabled': boolean(), 'polarity': string(enum=['dark', 'bright'])}),
                 'blobs': array(blob), 'plugin': string(enum=['none', 'maize_root_cross_section']),
             }),

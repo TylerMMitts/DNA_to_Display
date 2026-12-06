@@ -332,6 +332,11 @@ def run(ds, ckpt, role='validation'):
     g, info, data = gwas(ds, ck, traits)
     g.to_csv(out / f'gwas_{role}.csv', index=False)
     known = known_genes(ds)
+    if not len(g) and known is None:
+        # GWAS needs at least 30 training lines with trait values; a small panel has none to map.
+        return {'gene_maps_source': 'none', 'genes_mapped': 0, 'gwas_significant_total': 0,
+                'gene_maps_note': f"no gene maps: GWAS needs at least 30 training lines with trait values, "
+                                  f"this dataset has {info['lines']}"}
     picks, source = choose(g, traits, known)
     real = pd.read_csv(ds.results_dir / 'traits' / 'real_line_means.csv', index_col=0)
     real_sd = {t: float(real[t].std()) for t in traits if t in real}

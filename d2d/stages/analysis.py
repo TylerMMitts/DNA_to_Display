@@ -72,6 +72,9 @@ def evaluate(ds, role, n_seeds=N_SEEDS, checkpoint=None, progress=None):
     recipe = (ds.config().get('traits') or {}).get('recipe')
     measured_path = out / f'generated_traits_{role}.csv'
     have = pd.read_csv(measured_path) if measured_path.exists() else pd.DataFrame(columns=['image'])
+    want = {t['measured_name'] for t in (ds.config().get('traits') or {}).get('traits', [])}
+    if len(have) and not want <= set(have.columns):        # measured with an earlier recipe
+        have = pd.DataFrame(columns=['image'])
     todo = index[~index.image.isin(have.image)]
     if len(todo):
         new = measure_paths([gen_dir / f for f in todo.image], recipe)
@@ -249,14 +252,34 @@ class Analysis(Stage):
         })
 
     def default_decision(self, ds, report):
+        def num(v):
+            return v is not None and np.isfinite(v)
+
         mg, mb = report.get('mean_r_generated'), report.get('mean_r_genomic_prediction')
-        head = (f"Mean r {mg:.2f} over {len(report['traits']) - len(report.get('unmeasurable_traits') or [])} measurable traits on {report['lines']} validation lines "
-                f"(genomic prediction {mb:.2f})." if mg is not None and mb is not None else 'No traits scored.')
+        n_ok = len(report['traits']) - len(report.get('unmeasurable_traits') or [])
+        lines = report.get('lines') or 0
+        if num(mg):
+            # The genomic-prediction baseline needs 30 training lines; a small panel is scored without it.
+            head = (f"Mean r {mg:.2f} over {n_ok} measurable traits on {lines} validation lines"
+                    + (f" (genomic prediction {mb:.2f})." if num(mb) else
+                       ' (no genomic-prediction baseline: it needs at least 30 training lines).'))
+        elif report.get('traits'):
+            head = (f"{len(report['traits'])} traits measured on {report.get('images', 0)} generated images of "
+                    f"{lines} validation lines, too few lines for a correlation.")
+        else:
+            head = 'No traits scored.'
+        caveats = ['Validation lines only; the test lines stay sealed until the final check.']
+        if 0 < lines < 10:
+            caveats.append(f'Only {lines} validation lines: each correlation rests on {lines} points and can '
+                           'swing anywhere from -1 to 1 by chance.')
+        if report.get('gene_maps_note'):
+            caveats.append(report['gene_maps_note'] + '.')
         return {'headline': head, 'evaluate_test_lines': False,
-                'per_trait': [{'trait': t['trait'], 'comment': f"r {t['r_generated']:.2f} vs GP {t['r_genomic_prediction']:.2f}"
-                               if t['r_generated'] is not None and t['r_genomic_prediction'] is not None else ''}
+                'per_trait': [{'trait': t['trait'], 'comment': (f"r {t['r_generated']:.2f}"
+                               + (f" vs GP {t['r_genomic_prediction']:.2f}" if num(t['r_genomic_prediction']) else ''))
+                               if num(t['r_generated']) else ''}
                               for t in report['traits']],
-                'caveats': ['Validation lines only; the test lines stay sealed until the final check.']
+                'caveats': caveats
                 + ([f"Not counted in the mean: {', '.join(report['unmeasurable_traits'])} (generated images "
                     'measure differently from real ones, see why_not in the report).']
                    if report.get('unmeasurable_traits') else []),

@@ -181,10 +181,26 @@ def contrast_mask(a, polarity='auto', window=0.08, contrast=None):
     hi = max(2.5 * lo, otsu(above)) if above.size > 50 else 2.5 * lo
     from skimage.filters import apply_hysteresis_threshold
     m = apply_hysteresis_threshold(diff, max(lo, 0.4 * hi), hi)
-    # Backdrop lines: a straight run across an eighth of the image that is thin across.
+    # Backdrop lines, thin across: a horizontal run across an eighth of the image (a wall-floor
+    # seam, a skirting board, a bench edge), or a vertical one nearly the image's full height
+    # (a wall corner). An upright subject's stem or central spike is a long thin vertical run
+    # too, so a shorter vertical run is never a backdrop line: erasing it split upright tassels
+    # into pieces and only one fragment was kept. A seam seen in perspective slopes a little, so
+    # near-horizontal runs are also found on the mask grown a few pixels across the line; a
+    # drooping branch can be that flat too, but it is strongly darker than the wall, and a seam
+    # is not (tassels: seam 90th percentile under 0.6 x hi, flat branches' median above hi).
     thick = max(3, int(round(0.025 * side)))
-    for axis, span in ((1, w), (0, h)):
-        lines = _runs(m, max(8, int(0.12 * span)), axis)
+    slack = max(1, int(round(0.006 * side)))
+    for axis, length in ((1, int(0.12 * w)), (0, int(0.9 * h))):
+        lines = _runs(m, max(8, length), axis)
+        if axis == 1:
+            grown = ndimage.binary_dilation(m, structure=np.ones((2 * slack + 1, 1), bool))
+            shallow = _runs(grown, max(8, length), axis) & m & ~_runs(m, thick, 0)
+            fl, k = ndimage.label(shallow, structure=np.ones((3, 3)))
+            if k:
+                p90 = ndimage.labeled_comprehension(diff, fl, range(1, k + 1),
+                                                    lambda v: np.percentile(v, 90), float, 0.0)
+                lines |= np.isin(fl, np.flatnonzero(p90 < 0.75 * hi) + 1)
         if lines.any():
             across = _runs(m, thick, 1 - axis)
             m &= ~(lines & ~across)
@@ -214,8 +230,21 @@ def contrast_mask(a, polarity='auto', window=0.08, contrast=None):
     flat = np.array([(ys.stop - ys.start) <= max(2, 0.02 * h) and (xs.stop - xs.start) >= 4 * (ys.stop - ys.start)
                      for ys, xs in ndimage.find_objects(lab)])
     flat[main - 1] = False
-    chosen = np.flatnonzero(keep & (inside >= 0.7) & ~flat) + 1
-    return np.isin(lab, chosen)
+    ok = keep & ~flat
+    chosen = ok & (inside >= 0.7)
+    # And branch-sized pieces within a small gap of what is kept that overlap the main piece's
+    # box: a long branch whose base is pale (no darker than the wall) reaches well outside the
+    # box. Small pieces near the base (fallen anthers on the floor) and pieces wholly outside the
+    # box (the stand's dark rim below a stem) are not branches.
+    gap = max(2, int(round(0.025 * side)))
+    big = (sizes >= max(50, 0.02 * sizes[main - 1])) & (inside > 0)
+    for _ in range(3):
+        near = ndimage.binary_dilation(np.isin(lab, np.flatnonzero(chosen) + 1), iterations=gap)
+        touching = ok & big & (ndimage.sum(near, lab, range(1, n + 1)) > 0)
+        if not (touching & ~chosen).any():
+            break
+        chosen |= touching
+    return np.isin(lab, np.flatnonzero(chosen) + 1)
 
 
 def survey_one(path):

@@ -435,6 +435,13 @@ def main(overrides=None):
         # WIDIV_WINDOW_LD_R2 sets it (e.g. 0.5).
         window_ld_r2 = (float(os.environ['WIDIV_WINDOW_LD_R2'])
                         if os.environ.get('WIDIV_WINDOW_LD_R2') else None)
+        # LD-cut windows (snp_encoding 'windows' only): as many windows of about
+        # window_size SNPs as fixed ones, but each boundary moved to the weakest LD
+        # point within 40% of a window of its even position
+        # (widiv_window_encoding.ld_cut_windows). For panels like WiDiv where LD
+        # decays faster than the SNP spacing, so LD blocks come out as single SNPs.
+        # WIDIV_WINDOW_LD_CUTS=1 sets it.
+        window_ld_cuts = os.environ.get('WIDIV_WINDOW_LD_CUTS', '0') == '1'
         # PCs kept beside the windows for population structure. WIDIV_WINDOW_PCS overrides it.
         window_pcs = int(os.environ.get('WIDIV_WINDOW_PCS', 32))
         # Features each window's SNPs are mapped to.
@@ -566,6 +573,10 @@ def main(overrides=None):
         raise SystemExit("window_ld_r2 (LD-block windows) is only implemented for snp_encoding='windows'")
     if cfg.window_ld_r2 is not None and not 0 < cfg.window_ld_r2 < 1:
         raise SystemExit(f"window_ld_r2 must be between 0 and 1, not {cfg.window_ld_r2}")
+    if cfg.window_ld_cuts and cfg.snp_encoding != 'windows':
+        raise SystemExit("window_ld_cuts (LD-cut windows) is only implemented for snp_encoding='windows'")
+    if cfg.window_ld_cuts and cfg.window_ld_r2 is not None:
+        raise SystemExit("set one of window_ld_cuts and window_ld_r2, not both")
     if cfg.pca_match_heldout and (windows or cfg.orthogonalize_qtl):
         raise SystemExit("pca_match_heldout is only implemented for snp_encoding='pca' "
                          "without orthogonalize_qtl")
@@ -575,10 +586,11 @@ def main(overrides=None):
     qtl_removal = {'exclude_qtl_kb': cfg.exclude_qtl_kb, 'orthogonalize_qtl': cfg.orthogonalize_qtl}
     encoding_name = ('widiv_dosage_hybrid' if hybrid else 'widiv_dosage_windows' if windows
                      else 'widiv_dosage_qtl_only' if qtl_only else 'widiv_dosage_pca')
-    # ld_r2 is appended only when set, so fixed-window checkpoints still resume.
+    # ld_r2 and ld_cuts are appended only when set, so fixed-window checkpoints still resume.
     window_settings = ((cfg.window_size, cfg.window_pcs, cfg.window_dim, cfg.window_sparsity,
                         cfg.window_warmup_epochs, cfg.window_ramp_epochs)
-                       + ((cfg.window_ld_r2,) if cfg.window_ld_r2 is not None else ()))
+                       + ((cfg.window_ld_r2,) if cfg.window_ld_r2 is not None else ())
+                       + (('ld_cuts',) if cfg.window_ld_cuts else ()))
     hybrid_settings = ((cfg.hybrid_summary_pcs, cfg.hybrid_window_dropout, cfg.hybrid_summary_tokens)
                        if hybrid else None)
     preset = SIZE_PRESETS[size]
@@ -589,6 +601,7 @@ def main(overrides=None):
                                 + ('_scaled' if cfg.latent_scaling == 'channel' else '')
                                 + ('_layout' if cfg.layout_channel else '')
                                 + ((f'_ldwindows{cfg.window_ld_r2:g}' if cfg.window_ld_r2 is not None
+                                    else f'_ldcuts{cfg.window_size}' if cfg.window_ld_cuts
                                     else f'_windows{cfg.window_size}')
                                    + f'_pc{cfg.window_pcs}_sp{cfg.window_sparsity:.0e}' if windows else '')
                                 + (f'_hybrid{cfg.hybrid_summary_pcs}_drop{cfg.hybrid_window_dropout:g}'
@@ -735,7 +748,8 @@ def main(overrides=None):
         elif windows:
             snp_map = pd.read_csv(resolve_input(cfg.snp_map_path, 'WiDiv SNP map')).set_index('snp')
             snp_map = snp_map.loc[snp_names]
-            projector = DosageWindowLayout(cfg.window_size, cfg.window_pcs, ld_r2=cfg.window_ld_r2).fit(
+            projector = DosageWindowLayout(cfg.window_size, cfg.window_pcs, ld_r2=cfg.window_ld_r2,
+                                           ld_cuts=cfg.window_ld_cuts).fit(
                 dosage[fit_rows], snp_names, snp_map['chr'].to_numpy(), snp_map['pos'].to_numpy(),
                 orthogonalize_columns=qtl_cols if cfg.orthogonalize_qtl else None)
             print(f"  window sparsity {cfg.window_sparsity:g} per open window after a "

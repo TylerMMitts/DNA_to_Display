@@ -69,6 +69,49 @@ def ld_blocks(z, r2):
     return blocks
 
 
+# Windows cut at LD troughs, for a diverse panel where LD decays faster than the SNP
+# spacing and ld_blocks gives tens of thousands of one-SNP blocks (WiDiv: 78,098 at
+# r^2 >= 0.5, 89% single SNPs, against 458 fixed windows). Same number of windows as
+# fixed ones of `size` SNPs, but each boundary moves from its even position to the
+# weakest LD point near it: the cut between SNPs j-1 and j scores the mean r^2 of every
+# pair (a, b) with a in the `span` SNPs before it and b in the `span` after; the lowest
+# score within +-40% of a window from the even position wins (a recombination hotspot
+# leaves the SNPs either side nearly independent). Windows stay 20-180% of `size`, so
+# only where the boundaries fall differs from fixed windows, not how many there are or
+# roughly how big. z: (lines, SNPs) standardised dosages of one chromosome in genome order.
+def ld_cut_windows(z, size, span=10):
+    z = np.asarray(z, dtype=np.float64)
+    p = z.shape[1]
+    k = math.ceil(p / size)
+    if k <= 1:
+        return [np.arange(p)]
+    norm = np.sqrt((z * z).sum(0))
+    norm[norm == 0] = np.inf                        # monomorphic SNPs: r = 0 with everything
+    score = np.zeros(p + 1)
+    count = np.zeros(p + 1)
+    for d in range(1, 2 * span):
+        r2 = ((z[:, :-d] * z[:, d:]).sum(0) / (norm[:-d] * norm[d:])) ** 2    # r^2(i, i + d)
+        for back in range(max(1, d - span + 1), min(d, span) + 1):
+            # pairs (a, b) = (j - back, j - back + d) straddle cut j when b >= j, i.e. d >= back
+            j = np.arange(back, p - d + back)
+            score[j] += r2[j - back]
+            count[j] += 1
+    score = np.where(count > 0, score / np.maximum(count, 1), np.inf)
+    target = p / k
+    reach, floor = 0.4 * target, max(1, int(0.2 * target))
+    cuts, prev = [], 0
+    for i in range(1, k):
+        lo = max(prev + floor, int(round(i * target - reach)))
+        hi = min(p - floor * (k - i), int(round(i * target + reach)))
+        if hi < lo:
+            lo = hi = max(prev + 1, min(int(round(i * target)), p - (k - i)))
+        c = lo + int(np.argmin(score[lo:hi + 1]))
+        cuts.append(c)
+        prev = c
+    edges = [0] + cuts + [p]
+    return [np.arange(a, b) for a, b in zip(edges[:-1], edges[1:])]
+
+
 class DosageWindowLayout:
     # The fitted part of option F: dosage standardisation and PCs (a
     # DosagePCAProjector) and the window layout. Plays the projector's role in
@@ -77,11 +120,15 @@ class DosageWindowLayout:
 
     kind = 'widiv_dosage_windows'
 
-    def __init__(self, window_size=200, n_pcs=32, ld_r2=None):
+    def __init__(self, window_size=200, n_pcs=32, ld_r2=None, ld_cuts=False):
         self.window_size = int(window_size)
         self.n_pcs = int(n_pcs)
         # None: fixed windows of window_size SNPs. A number: LD-block windows (ld_blocks).
         self.ld_r2 = None if ld_r2 is None else float(ld_r2)
+        # True: as many windows as fixed ones, boundaries moved to LD troughs (ld_cut_windows).
+        self.ld_cuts = bool(ld_cuts)
+        if self.ld_cuts and self.ld_r2 is not None:
+            raise ValueError("ld_cuts and ld_r2 are two different window layouts - set one")
         self.pca = None
         self.windows = None             # one list of matrix columns per window, genome order
         self.window_chromosome = None
@@ -118,11 +165,13 @@ class DosageWindowLayout:
         self.positions = positions.tolist()
         order = np.lexsort((positions, chromosomes))
         self.windows, self.window_chromosome = [], []
-        z = self.pca._standardize(dosage) if self.ld_r2 is not None else None
+        z = self.pca._standardize(dosage) if (self.ld_r2 is not None or self.ld_cuts) else None
         for c in dict.fromkeys(chromosomes[order].tolist()):
             cols = order[chromosomes[order] == c]
             if self.ld_r2 is not None:
                 blocks = ld_blocks(z[:, cols], self.ld_r2)
+            elif self.ld_cuts:
+                blocks = ld_cut_windows(z[:, cols], self.window_size)
             else:
                 blocks = [np.arange(s, min(s + self.window_size, len(cols)))
                           for s in range(0, len(cols), self.window_size)]
@@ -133,7 +182,10 @@ class DosageWindowLayout:
             sizes = [len(w) for w in self.windows]
             kind = (f"LD blocks (r^2 >= {self.ld_r2:g} with the block's first SNP) of "
                     f"{min(sizes)}-{max(sizes)} SNPs, median {int(np.median(sizes))}"
-                    if self.ld_r2 is not None else f"windows of up to {self.window_size} SNPs")
+                    if self.ld_r2 is not None else
+                    f"windows cut at LD troughs, {min(sizes)}-{max(sizes)} SNPs, median "
+                    f"{int(np.median(sizes))}" if self.ld_cuts else
+                    f"windows of up to {self.window_size} SNPs")
             print(f"  {self.n_windows} {kind} on {len(set(self.window_chromosome))} chromosomes, "
                   f"plus {self.n_pcs} PCs")
         return self
@@ -197,13 +249,13 @@ class DosageWindowLayout:
                 'pca': self.pca.state_dict(), 'windows': self.windows,
                 'window_chromosome': self.window_chromosome, 'snp_names': self.snp_names,
                 'positions': self.positions, 'qtl_columns': self.qtl_columns, 'qtl_beta': self.qtl_beta,
-                'ld_r2': self.ld_r2}
+                'ld_r2': self.ld_r2, 'ld_cuts': self.ld_cuts}
 
     # The saved windows are used as they are, so a checkpoint loads the same
     # blocks it was trained with whatever ld_blocks would find today.
     @classmethod
     def from_state_dict(cls, state):
-        obj = cls(state['window_size'], state['n_pcs'], state.get('ld_r2'))
+        obj = cls(state['window_size'], state['n_pcs'], state.get('ld_r2'), state.get('ld_cuts', False))
         obj.pca = DosagePCAProjector.from_state_dict(state['pca'])
         obj.windows = [list(map(int, w)) for w in state['windows']]
         obj.window_chromosome = list(state['window_chromosome'])
@@ -274,7 +326,7 @@ class GatedDosageWindowEncoder(nn.Module):
             self.snp_scale.copy_(torch.as_tensor(pca.scale_))
             self.pca_components.copy_(torch.as_tensor(pca.components_))
             self.window_index.copy_(torch.as_tensor(layout.gather_index()))
-            if getattr(layout, 'ld_r2', None) is not None:
+            if getattr(layout, 'ld_r2', None) is not None or getattr(layout, 'ld_cuts', False):
                 # LD blocks differ in size (5 to hundreds of SNPs); the default init
                 # scales every window by the widest, which would leave a 5-SNP block's
                 # features near zero. Rescale each to start at about unit spread.

@@ -12,6 +12,9 @@
 # A second, larger size is recommended alongside when the choice is close, the
 # way medium and large ran side by side for the mice.
 #
+# Before any of that, a signal check (d2d/signal_check.py) estimates from frozen image embeddings
+# how much of the look of unseen lines the genotype predicts, and the notes say what to expect.
+#
 # Training itself never runs here unless the dataset's configuration allows it:
 # the scripts are written for a SLURM cluster (or a local GPU), and the dashboard
 # follows the runs from their history files.
@@ -22,11 +25,31 @@ import pandas as pd
 from PIL import Image
 
 from ..project import write_json
-from .base import NOTES, Stage, array, boolean, integer, obj, string
+from .base import NOTES, Stage, array, boolean, integer, number, obj, string
 
 UNET = {'small': 2.7e6, 'medium': 8.8e6, 'large': 29.3e6}
 DIFFUSION_IMAGES_SEEN = 1.42e6
 LITEVAE_IMAGES_SEEN = 5.7e5
+# Validation lines (held out of training, used to pick the checkpoint and to score the analysis).
+# A fixed 10% leaves 3 lines of 27 or 7 of 72, too few for any correlation to mean much, so:
+#   - under KFOLD_BELOW training lines, K-fold: KFOLDS runs, each holding out a different
+#     fifth, so every training line is scored once (by the model that never saw it) while each
+#     model still trains on 80% of the lines;
+#   - above it, a single hold-out whose share shrinks with size, with no floor on the line count:
+#     20% at 100 lines, tapering (log scale) to 10% at 400 lines and above.
+KFOLD_BELOW = 100
+KFOLDS = 5
+HOLDOUT_SHARE = ((100, 0.2), (400, 0.1))
+
+
+def validation_plan(n_lines):
+    if n_lines < KFOLD_BELOW:
+        return {'scheme': 'kfold', 'folds': KFOLDS, 'fraction': round(1 / KFOLDS, 3)}
+    (n0, f0), (n1, f1) = HOLDOUT_SHARE
+    t = float(np.clip(np.log(n_lines / n0) / np.log(n1 / n0), 0, 1))
+    return {'scheme': 'holdout', 'folds': 0, 'fraction': round(f0 + (f1 - f0) * t, 3)}
+
+
 BASE_PPI = 3000            # parameters per training image that worked for low-variety images
 REFERENCE = [  # dataset, training images, PCs for 90%, size used, outcome
     {'dataset': 'WiDiv roots', 'train_images': 2930, 'pcs90': 26, 'size': 'medium', 'outcome': 'good'},
@@ -66,13 +89,21 @@ class Training(Stage):
         train_lines = set(split.line[split.split_random == 'train'].astype(str))
         meta['genotype'] = meta.genotype.astype(str)
         train = meta[meta.genotype.isin(train_lines)]
-        n_train = int(round(len(train) * 0.9))          # 10% of training lines are validation
-        conditions = int(round(train.genotype.nunique() * 0.9))
+        val = validation_plan(int(train.genotype.nunique()))
+        n_train = int(round(len(train) * (1 - val['fraction'])))     # validation lines do not train
+        conditions = int(round(train.genotype.nunique() * (1 - val['fraction'])))
         cx = image_complexity(ds.scaled_dir() / f for f in train.scaled_filename.sample(
             min(300, len(train)), random_state=0))
         gpu = _local_gpu()
+        try:
+            from ..signal_check import check_dataset
+            signal = check_dataset(ds)
+        except Exception as e:  # noqa: BLE001  the sizing does not depend on it
+            signal = {'error': f'{type(e).__name__}: {e}'}
         return {
+            'signal_check': signal,
             'train_images': n_train, 'train_conditions': conditions,
+            'train_lines': int(train.genotype.nunique()), 'validation': val,
             'images_per_condition': round(n_train / max(conditions, 1), 2),
             'image_complexity': cx,
             'params_per_image': {k: int(v / max(n_train, 1)) for k, v in UNET.items()},
@@ -93,6 +124,11 @@ class Training(Stage):
             'litevae_epochs': integer(), 'diffusion_epochs': integer(),
             'window_warmup': integer(), 'window_ramp': integer(),
             'executor': string(enum=['slurm', 'local']),
+            'validation': obj({'scheme': string(enum=['holdout', 'kfold']),
+                               'folds': integer('Runs for kfold (each holds out one part); 0 for holdout.'),
+                               'fraction': number('Share of training lines held out per run.')},
+                              'Validation lines: 5-fold below 100 training lines, else a hold-out of '
+                              '20% at 100 lines tapering to 10% at 400 and above.'),
             'notes': NOTES,
         })
 
@@ -110,14 +146,18 @@ class Training(Stage):
         # they memorise (launch_trainer.should_stop) and QC picks the best saved epoch, so a long
         # plan costs little. The upper bounds only keep a tiny dataset inside the 2-day walltime.
         epochs = int(np.clip(round(DIFFUSION_IMAGES_SEEN / n / 10) * 10, 100, 6000))
-        vae = int(np.clip(round(LITEVAE_IMAGES_SEEN / (n / 0.9) / 10) * 10, 40, 1500))
+        vae = int(np.clip(round(LITEVAE_IMAGES_SEEN / (n / (1 - report['validation']['fraction'])) / 10) * 10, 40, 1500))
         cfg = ds.config()
         executor = 'local' if cfg.get('training', {}).get('allow_local_training') else 'slurm'
         return {'sizes': sizes, 'litevae_epochs': vae, 'diffusion_epochs': epochs,
                 'window_warmup': int(epochs * 0.2), 'window_ramp': int(epochs * 0.2), 'executor': executor,
+                'validation': report['validation'],
                 'notes': (f"{best} gives {int(ppi[best])} parameters per image against a target of "
                           f"{int(target)} for this image variety ({pcs} PCs for 90%); "
-                          f"{epochs} diffusion and {vae} LiteVAE epochs match the earlier runs' steps.")}
+                          f"{epochs} diffusion and {vae} LiteVAE epochs match the earlier runs' steps. "
+                          + _validation_note(report['validation'], report['train_lines'])
+                          + (' ' + report['signal_check']['summary'] if (report.get('signal_check') or {}).get('summary')
+                             else ''))}
 
     def prompt(self, ds, report):
         return ('Choose model size(s) and training length from the dataset size and image '
@@ -131,6 +171,11 @@ class Training(Stage):
                'WIDIV_LITEVAE_EPOCHS': str(d['litevae_epochs']),
                'WIDIV_WINDOW_WARMUP': str(d['window_warmup']), 'WIDIV_WINDOW_RAMP': str(d['window_ramp'])}
         env.update((cfg.get('genetics') or {}).get('env', {}))
+        val = d.get('validation') or {'scheme': 'holdout', 'folds': 0, 'fraction': 0.1}
+        if val['scheme'] == 'kfold':
+            env['WIDIV_VAL_FOLDS'] = str(val['folds'])
+        else:
+            env['WIDIV_VAL_FRACTION'] = str(val['fraction'])
         out = ds.stage_dir('training')
         out.mkdir(parents=True, exist_ok=True)
         exports = '\n'.join(f'export {k}={v}' for k, v in env.items())
@@ -153,10 +198,11 @@ class Training(Stage):
         # at the d2d workspace in memory), from the repository root.
         (out / 'train_litevae.sbatch').write_text(
             header(f'litevae_{ds.name}') + f'python -u -m d2d.launch_trainer {ds.name} litevae\n', newline='\n')
-        # One array task per size x encoding: the encodings genetics left to the held-out
-        # result (compare) train side by side, and QC keeps the best.
+        # One array task per size x encoding (x fold, for K-fold validation): the encodings
+        # genetics left to the held-out result (compare) train side by side, and QC keeps the best.
+        from ..launch_trainer import expand_runs
         compare = (cfg.get('genetics') or {}).get('compare') or []
-        variants = [(s, c['env']) for s in d['sizes'] for c in compare] or [(s, {}) for s in d['sizes']]
+        variants = expand_runs(d['sizes'], compare, val)
         cases = ''.join(f'  {i}) export DIFFUSION_SIZE={s}' + ''.join(f' {k}={v}' for k, v in e.items()) + ' ;;\n'
                         for i, (s, e) in enumerate(variants))
         (out / 'train_diffusion.sbatch').write_text(
@@ -190,13 +236,22 @@ class Training(Stage):
             + '\n'.join(f'scp -r {p} {host}:{remote}/{p}' for p in copy) + '\n', newline='\n')
         ds.update_config(training={'sizes': d['sizes'], 'litevae_epochs': d['litevae_epochs'],
                                    'diffusion_epochs': d['diffusion_epochs'], 'executor': d['executor'],
-                                   'env': env},
+                                   'env': env, 'validation': val},
                          pipeline={'epochs': d['diffusion_epochs'], 'litevae_epochs': d['litevae_epochs'],
                                    'window_warmup': d['window_warmup'], 'window_ramp': d['window_ramp']})
         return {'summary': f"scripts for {', '.join(d['sizes'])} written ({d['executor']})"
                            + (f", {len(variants)} diffusion runs comparing {', '.join(c['encoding'] for c in compare)}"
-                              if compare else ''),
+                              if compare else '')
+                           + (f", {val['folds']}-fold validation" if val['scheme'] == 'kfold' else ''),
                 'scripts': [str(p.relative_to(ds.root)) for p in out.iterdir()], 'env': env}
+
+
+def _validation_note(val, n_lines):
+    if val['scheme'] == 'kfold':
+        return (f"With {n_lines} training lines, {val['folds']}-fold validation: {val['folds']} runs per setting, "
+                f"each holding out a different {round(n_lines / val['folds'])} lines, so every line is scored "
+                'by a model that never saw it.')
+    return f"{round(val['fraction'] * n_lines)} of {n_lines} training lines held out for validation."
 
 
 def _local_gpu():

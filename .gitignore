@@ -72,3 +72,6 @@ d2d/desktop/node_modules/
 d2d/desktop/dist/
 d2d/desktop/.cache/
 d2d/desktop/resources/
+
+# One-off analysis scripts from Claude sessions; kept locally, never pushed.
+code/session_scripts/

@@ -359,7 +359,14 @@ def main(overrides=None):
 
         # Share of training lines held back for checkpoint selection and the
         # per-epoch genotype gain. The delivered test lines are separate again.
-        val_fraction = 0.1
+        # WIDIV_VAL_FRACTION overrides it.
+        val_fraction = float(os.environ.get('WIDIV_VAL_FRACTION', 0.1))
+        # K-fold validation for small panels, where 10% is a handful of lines: the
+        # training lines are cut into val_folds parts and this run holds out part
+        # val_fold (0-based), so K runs together score every training line once.
+        # 0 keeps the single val_fraction hold-out. WIDIV_VAL_FOLDS / WIDIV_VAL_FOLD set them.
+        val_folds = int(os.environ.get('WIDIV_VAL_FOLDS', 0))
+        val_fold = int(os.environ.get('WIDIV_VAL_FOLD', 0))
         save_every = 25
 
         # PCA size. 0.80 of the training lines' variance is 369 components for
@@ -577,6 +584,11 @@ def main(overrides=None):
         raise SystemExit("window_ld_cuts (LD-cut windows) is only implemented for snp_encoding='windows'")
     if cfg.window_ld_cuts and cfg.window_ld_r2 is not None:
         raise SystemExit("set one of window_ld_cuts and window_ld_r2, not both")
+    if cfg.val_folds and not (cfg.val_folds >= 2 and 0 <= cfg.val_fold < cfg.val_folds):
+        raise SystemExit(f"val_fold must be 0..{cfg.val_folds - 1} and val_folds at least 2, "
+                         f"not fold {cfg.val_fold} of {cfg.val_folds}")
+    if not cfg.val_folds and not 0 < cfg.val_fraction < 1:
+        raise SystemExit(f"val_fraction must be between 0 and 1, not {cfg.val_fraction}")
     if cfg.pca_match_heldout and (windows or cfg.orthogonalize_qtl):
         raise SystemExit("pca_match_heldout is only implemented for snp_encoding='pca' "
                          "without orthogonalize_qtl")
@@ -613,6 +625,9 @@ def main(overrides=None):
                                 + ('_matched' if cfg.pca_match_heldout else '')
                                 + (f'_noqtl{cfg.exclude_qtl_kb}kb' if cfg.exclude_qtl_kb is not None else '')
                                 + ('_orth' if cfg.orthogonalize_qtl else '')
+                                + (f'_val{round(cfg.val_fraction * 100)}'
+                                   if not cfg.val_folds and cfg.val_fraction != 0.1 else '')
+                                + (f'_fold{cfg.val_fold}of{cfg.val_folds}' if cfg.val_folds else '')
                                 + litevae_tag(cfg.litevae_checkpoint))
     # The UNet's channels: the LiteVAE's, plus the layout channel when it is on.
     unet_channels = cfg.latent_channels + int(cfg.layout_channel)
@@ -685,7 +700,8 @@ def main(overrides=None):
     # Lines: training lines of this split minus validation lines fit the model;
     # test lines are left out entirely.
     split_table = load_split(resolve_input(cfg.split_path, 'WiDiv train/test split'))
-    val_lines = choose_val_lines(split_table, split, cfg.val_fraction, cfg.seed)
+    val_lines = choose_val_lines(split_table, split, cfg.val_fraction, cfg.seed,
+                                 folds=cfg.val_folds, fold=cfg.val_fold)
     train_lines = set(split_table.index[split_table[split] == 'train']) - val_lines
     test_lines = set(split_table.index[split_table[split] == 'test'])
     if resume_ckpt is not None and set(resume_ckpt['val_genotypes']) != val_lines:
@@ -1281,6 +1297,7 @@ def main(overrides=None):
                 'litevae_epoch': litevae_epoch,
                 'split': split,
                 'val_genotypes': sorted(val_lines),
+                'val_fold': [cfg.val_fold, cfg.val_folds] if cfg.val_folds else None,
                 'test_genotypes': sorted(test_lines),
                 'model_size': size,
                 'image_size': cfg.image_size,

@@ -14,6 +14,9 @@
 # The agent is only consulted when a check fires: it looks at the previews next
 # to real images and says what went wrong and what to do (stop and restart from
 # an epoch, drop images, pick another checkpoint).
+import re
+
+import numpy as np
 import pandas as pd
 
 from .. import qc_checks as Q
@@ -48,7 +51,8 @@ class QC(Stage):
                                                      labels=[p.stem for p in previews] + ['real'] * len(real[:6]),
                                                      title=f"{run['name']}: latest previews, then real images")
             entry = {'run': run['name'], 'kind': run['kind'], **Q.summary(h, run['kind']), 'issues': issues}
-            if run['kind'] == 'diffusion' and meta is not None:
+            # Under K-fold validation the folds of one setting look alike: render fold 0 only.
+            if run['kind'] == 'diffusion' and meta is not None and _fold_of(run['name']) in (None, 0):
                 cand = render_candidates(ds, run, entry, meta, out)
                 if cand:
                     entry['candidates'] = cand['table']
@@ -81,6 +85,9 @@ class QC(Stage):
                                  'detail': string(), 'action': string()})),
             'recommended_checkpoint': string('Run and epoch to use, e.g. "diffusion_x_medium epoch 210"; '
                                              '"" if none is ready.'),
+            'fold_checkpoints': array(string(), 'Under K-fold validation (runs named _fold<k>of<K>): one '
+                                      '"run epoch N" per fold of the chosen setting, which the analysis uses to '
+                                      'score every line with the model that held it out. [] otherwise.'),
             'notes': NOTES,
         })
 
@@ -89,22 +96,38 @@ class QC(Stage):
         sev = {i['severity'] for i in issues}
         verdict = 'fail' if 'fail' in sev else 'warning' if 'warning' in sev else 'ok'
         diff = [r for r in report['runs'] if r['kind'] == 'diffusion' and r.get('best_epoch')]
+        # Under a K-fold plan, only its fold runs: earlier single hold-out runs of the same dataset
+        # were scored on other validation lines and are not comparable.
+        if ds is not None and ((ds.config().get('training') or {}).get('validation') or {}).get('scheme') == 'kfold':
+            diff = [r for r in diff if _fold_of(r['run']) is not None] or diff
         # Runs of different encodings (genetics `compare`): the one whose genotype helps most on
         # held-out lines wins; denoising loss alone favours whichever memorises best.
         compared = len({_encoding_of(r['run']) for r in diff}) > 1
         # Each run's epoch: the saved checkpoint with the best held-out genotype gain while not
         # memorising (qc_checks.select_epoch); runs without the gains fall back to lowest loss.
         gains = [r for r in diff if r.get('gain_heldout_selected') is not None]
+        # K-fold runs: one setting is its folds together, judged by their mean held-out gain; each
+        # fold keeps its own selected epoch, and the analysis scores each line with its fold's model.
+        groups = {}
+        for r in (gains or diff):
+            groups.setdefault(_setting(r['run']), []).append(r)
+        folds = []
         if gains:
-            best = max(gains, key=lambda r: r['gain_heldout_selected'])
+            key = max(groups, key=lambda k: np.mean([r['gain_heldout_selected'] for r in groups[k]]))
+            best = max(groups[key], key=lambda r: r['gain_heldout_selected'])
         else:
             best = min(diff, key=lambda r: r['best_val_loss']) if diff else None
-        epoch = (best.get('selected_epoch') or best['best_epoch']) if best else None
+            key = _setting(best['run']) if best else None
+        epoch = _epoch(best) if best else None
+        if best and _fold_of(best['run']) is not None:
+            folds = [f"{r['run']} epoch {_epoch(r)}" for r in sorted(groups[key], key=lambda r: _fold_of(r['run']))]
         return {'verdict': verdict, 'issues': issues,
                 'recommended_checkpoint': f"{best['run']} epoch {epoch}" if best else '',
+                'fold_checkpoints': folds,
                 'notes': (f'{len(issues)} issues across {len(report["runs"])} runs; '
                           f'{report["excluded_inputs"]} input images excluded.'
-                          + (_kept_note(best, epoch, compared) if gains else ''))}
+                          + (_kept_note(best, epoch, compared) if gains else '')
+                          + (_folds_note(groups[key], folds) if folds and gains else ''))}
 
     def prompt(self, ds, report):
         return ('Review the training runs and their latest previews against real images. Say '
@@ -116,7 +139,8 @@ class QC(Stage):
                 'realistic images over a slightly higher held-out gain.')
 
     def apply(self, ds, d):  # noqa: D401
-        ds.update_config(qc={'verdict': d['verdict'], 'recommended_checkpoint': d['recommended_checkpoint']})
+        ds.update_config(qc={'verdict': d['verdict'], 'recommended_checkpoint': d['recommended_checkpoint'],
+                             'fold_checkpoints': d.get('fold_checkpoints') or []})
         return {'summary': f"QC {d['verdict']}: {len(d['issues'])} issues", 'verdict': d['verdict']}
 
 
@@ -210,6 +234,29 @@ def _kept_note(best, epoch, compared):
            else 'the best saved checkpoint')
     return (f' Kept {best["run"]} epoch {epoch}: held-out genotype gain {best["gain_heldout_selected"]:.4f}, '
             f'{why}' + (' (encodings compared)' if compared else '') + '.')
+
+
+def _fold_of(run):
+    """The validation fold of a K-fold run (trainer run name ..._fold<k>of<K>...), else None."""
+    m = re.search(r'_fold(\d+)of\d+', run)
+    return int(m.group(1)) if m else None
+
+
+def _setting(run):
+    """A run's name without its fold: the folds of one setting share it."""
+    return re.sub(r'_fold\d+of\d+', '', run)
+
+
+def _epoch(r):
+    return r.get('selected_epoch') or r['best_epoch']
+
+
+def _folds_note(runs, folds):
+    g = [r['gain_heldout_selected'] for r in runs if r.get('gain_heldout_selected') is not None]
+    return (f' K-fold validation: this setting’s {len(runs)} fold runs average a held-out gain of '
+            f'{np.mean(g):.4f} (range {min(g):.4f} to {max(g):.4f}); the analysis scores each line with the fold '
+            'model that held it out.' + ('' if len(folds) == int(re.search(r'of(\d+)', runs[0]['run']).group(1))
+                                         else ' Not every fold has finished, so some lines are not scored yet.'))
 
 
 def _encoding_of(run):

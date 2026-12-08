@@ -48,9 +48,26 @@ def load_split(path):
 # evaluation. Chosen the same way as that split's test lines: random lines for
 # split_random, whole genetic clusters for split_cluster (whose test set is
 # whole clusters, so a random-line validation set would measure the easier case).
-def choose_val_lines(split_table, split, fraction, seed):
+# With folds (K >= 2), the training lines (or, for split_cluster, whole clusters) are
+# cut into K parts of near-equal size and part `fold` is returned, so K runs with
+# folds 0..K-1 hold out every training line exactly once; fraction is then unused.
+def choose_val_lines(split_table, split, fraction, seed, folds=0, fold=0):
     train = split_table[split_table[split] == 'train']
     rng = np.random.default_rng(seed)
+    if folds:
+        if split == 'split_random':
+            lines = train.index.to_numpy().copy()
+            rng.shuffle(lines)
+            return set(lines[fold::folds])
+        clusters = np.array(sorted(train.cluster.unique()))
+        rng.shuffle(clusters)
+        sizes = np.zeros(folds)
+        part = {}
+        for c in clusters:          # each cluster to the smallest part so far
+            k = int(np.argmin(sizes))
+            part[c] = k
+            sizes[k] += int((train.cluster == c).sum())
+        return set(train.index[train.cluster.map(part) == fold])
     target = int(round(len(train) * fraction))
     if split == 'split_random':
         lines = train.index.to_numpy().copy()

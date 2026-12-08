@@ -165,6 +165,36 @@ def memorisation(ds, ckpt_name, gen_paths, target_lines, test_lines, out_png, n_
             out['closest_pairs_figure'] = out_png.name
             out['closest_pairs'] = [{'generated': _name(gen_files[i]), 'training': _name(tr_files[nn[i]]),
                                      'distance': float(dg[i])} for i in order]
+    out['verdict'] = _verdict(out)
+    return out
+
+
+def fold_memorisation(ds, fold_ckpts, folds, gen_dir, held, out_png):
+    """Memorisation under K-fold validation: the genotype gains averaged over the fold runs (each at
+    its own checkpoint's epoch), and the copy test on fold 0's generated images against the lines
+    its model trained on (every other fold's)."""
+    test = set(held) - set(folds)
+    per = []
+    for k, c in enumerate(fold_ckpts):
+        lines = sorted(l for l, f in folds.items() if f == k)
+        paths = sorted(p for l in lines for p in gen_dir.glob(f'{l}_seed*.png')) if k == 0 else []
+        per.append(memorisation(ds, c.name, paths, lines, test, out_png))
+    out = {k: v for k, v in per[0].items() if k not in ('gain_trained', 'gain_heldout', 'gain_ratio', 'verdict')}
+    g = [(m['gain_trained'], m['gain_heldout']) for m in per if m.get('gain_heldout') is not None]
+    if g:
+        gt, gh = float(np.mean([a for a, _ in g])), float(np.mean([b for _, b in g]))
+        out.update(gain_trained=gt, gain_heldout=gh, gain_ratio=gt / gh if gh > 0 else None)
+    out['folds'] = [{'checkpoint': c.name, **{k: m.get(k) for k in ('epoch_evaluated', 'gain_trained', 'gain_heldout',
+                                                                    'gain_ratio', 'val_over_train_loss')}}
+                    for c, m in zip(fold_ckpts, per)]
+    vt = [m['val_over_train_loss'] for m in per if m.get('val_over_train_loss') is not None]
+    if vt:
+        out['val_over_train_loss'] = float(np.mean(vt))
+    out['verdict'] = _verdict(out)
+    return out
+
+
+def _verdict(out):
     verdict = []
     if out.get('gain_ratio') and out['gain_ratio'] > 1.5:
         verdict.append(f"genotype gain on training lines is {out['gain_ratio']:.1f}x the held-out gain")
@@ -172,8 +202,7 @@ def memorisation(ds, ckpt_name, gen_paths, target_lines, test_lines, out_png, n_
     if ct and ct['near_copy_share'] > 0.10:
         verdict.append(f"{ct['near_copy_share']:.0%} of generated images are closer to a training image than "
                        "95% of real held-out images are")
-    out['verdict'] = 'possible memorisation: ' + '; '.join(verdict) if verdict else 'no sign of memorisation'
-    return out
+    return 'possible memorisation: ' + '; '.join(verdict) if verdict else 'no sign of memorisation'
 
 
 def _name(p):

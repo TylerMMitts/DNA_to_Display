@@ -391,13 +391,38 @@ def encoding_of(run_name):
     return 'pca'
 
 
+def expand_runs(sizes, compare, validation=None):
+    """(size, extra env) for each size x encoding to compare x validation fold."""
+    runs = [(s, dict(c['env'])) for s in sizes for c in compare] or [(s, {}) for s in sizes]
+    folds = int((validation or {}).get('folds') or 0) if (validation or {}).get('scheme') == 'kfold' else 0
+    if folds:
+        runs = [(s, {**e, 'WIDIV_VAL_FOLD': str(k)}) for s, e in runs for k in range(folds)]
+    return runs
+
+
 def planned_runs(ds):
     """Every diffusion run the training stage planned: each size times each encoding genetics
-    left to compare. The job scripts, d2d.train and this launcher all train this list."""
+    left to compare, times each fold under K-fold validation. The job scripts, d2d.train and this
+    launcher all train this list."""
     cfg = ds.config()
-    sizes = (cfg.get('training') or {}).get('sizes') or ['medium']
+    tr = cfg.get('training') or {}
     compare = (cfg.get('genetics') or {}).get('compare') or []
-    return [(s, dict(c['env'])) for s in sizes for c in compare] or [(s, {}) for s in sizes]
+    return expand_runs(tr.get('sizes') or ['medium'], compare, tr.get('validation'))
+
+
+def validation_tag(env):
+    """The part of a run's name its validation settings add (the trainer's run_name):
+    '_fold<k>of<K>', '_val<pct>' for a hold-out other than 10%, or ''."""
+    folds = int(env.get('WIDIV_VAL_FOLDS') or 0)
+    if folds:
+        return f"_fold{int(env.get('WIDIV_VAL_FOLD') or 0)}of{folds}"
+    frac = float(env.get('WIDIV_VAL_FRACTION') or 0.1)
+    return f'_val{round(frac * 100)}' if frac != 0.1 else ''
+
+
+def run_validation_tag(run_name):
+    m = re.search(r'(_fold\d+of\d+|_val\d+)(?=_|$)', run_name)
+    return m.group(1) if m else ''
 
 
 def run_finished(ds, size, extra):
@@ -409,6 +434,8 @@ def run_finished(ds, size, extra):
     ld = bool(env.get('WIDIV_WINDOW_LD_R2'))
     for p in (ROOT / 'results' / 'training').glob(f'diffusion_{ds.name}_{size}_*'):
         if encoding_of(p.name) != enc or ('_ldwindows' in p.name) != ld:    # LD-block windows are their own run
+            continue
+        if run_validation_tag(p.name) != validation_tag(env):              # each fold is its own run
             continue
         if (p / 'run_summary.json').exists():
             return True
@@ -503,7 +530,8 @@ def train_planned(name, which):
     runs = planned_runs(ds)
 
     def label(size, extra):
-        return size + (f" {extra['WIDIV_SNP_ENCODING']}" if extra.get('WIDIV_SNP_ENCODING') else '')
+        return (size + (f" {extra['WIDIV_SNP_ENCODING']}" if extra.get('WIDIV_SNP_ENCODING') else '')
+                + (f" fold {extra['WIDIV_VAL_FOLD']}" if 'WIDIV_VAL_FOLD' in extra else ''))
     print(f"d2d: {len(runs)} planned diffusion run(s) for {name}: {', '.join(label(s, e) for s, e in runs)}"
           + (', after the LiteVAE' if which == 'both' else ''), flush=True)
     steps = ([('litevae', {})] if which == 'both' else []) + [('diffusion', {**e, 'DIFFUSION_SIZE': s}) for s, e in runs]
